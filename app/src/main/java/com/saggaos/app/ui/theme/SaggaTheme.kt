@@ -1,5 +1,5 @@
 /*
- * SaggaOS — Retro-Terminal CRT Theme Tokens (Jetpack Compose)
+ * SaggaOS — Antigravity / AI Studio Inspired Minimalist Theme
  * License: LGPL-2.1 (see LICENSE in repository root)
  */
 package com.saggaos.app.ui.theme
@@ -10,20 +10,30 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 
 object SaggaColors {
-    val Background = Color(0xFF0A0C0E)
-    val Surface = Color(0xFF11161B)
-    val SurfaceElevated = Color(0xFF171E25)
-    val Border = Color(0xFF23303B)
-    val PhosphorGreen = Color(0xFF00FF9C)
-    val PhosphorAmber = Color(0xFFFFB000)
-    val CrimsonError = Color(0xFFFF4D6D)
-    val TextPrimary = Color(0xFFE6F1F5)
-    val TextMuted = Color(0xFF8397A3)
+    val Background = Color(0xFF0B0D10)
+    val Surface = Color(0xFF12161B)
+    val SurfaceElevated = Color(0xFF171D24)
+    val UserBubble = Color(0xFF1A2330)
+    val Border = Color(0xFF222A34)
+    val BorderSubtle = Color(0xFF1B222B)
+
+    val Accent = Color(0xFF4DA3FF)
+    val AccentTeal = Color(0xFF2DD4BF)
+    val AccentAmber = Color(0xFFF5B74F)
+    val CrimsonError = Color(0xFFF0657D)
+
+    val TextPrimary = Color(0xFFE8EEF5)
+    val TextSecondary = Color(0xFF9AA7B8)
+    val TextMuted = Color(0xFF6B7888)
+
+    // Compatibility aliases for Linux shell & kernel logs screens
+    val PhosphorGreen = AccentTeal
+    val PhosphorAmber = AccentAmber
 }
 
-private val SaggaDarkScheme = darkColorScheme(
-    primary = SaggaColors.PhosphorGreen,
-    secondary = SaggaColors.PhosphorAmber,
+private val SaggaStudioScheme = darkColorScheme(
+    primary = SaggaColors.Accent,
+    secondary = SaggaColors.AccentTeal,
     error = SaggaColors.CrimsonError,
     background = SaggaColors.Background,
     surface = SaggaColors.Surface,
@@ -39,7 +49,7 @@ private val SaggaDarkScheme = darkColorScheme(
 @Composable
 fun SaggaTheme(content: @Composable () -> Unit) {
     MaterialTheme(
-        colorScheme = SaggaDarkScheme,
+        colorScheme = SaggaStudioScheme,
         content = content
     )
 }
