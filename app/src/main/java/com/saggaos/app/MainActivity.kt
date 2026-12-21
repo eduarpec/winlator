@@ -10,123 +10,119 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.MaterialTheme
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.saggaos.app.container.LinuxRootFs
-import com.saggaos.app.core.SystemTelemetry
+import androidx.lifecycle.lifecycleScope
+import com.saggaos.app.terminal.PtySession
+import com.saggaos.app.ui.screens.CoreScreen
+import com.saggaos.app.ui.screens.LogsScreen
+import com.saggaos.app.ui.screens.ShellScreen
+import com.saggaos.app.ui.theme.SaggaColors
+import com.saggaos.app.ui.theme.SaggaTheme
 
-private val CrtBlack = Color(0xFF0A0C0E)
-private val CrtSurface = Color(0xFF111519)
-private val PhosphorGreen = Color(0xFF00FF9C)
-private val PhosphorAmber = Color(0xFFFFB000)
-private val MutedText = Color(0xFF8FA3AD)
-
-private val SaggaColorScheme = darkColorScheme(
-    primary = PhosphorGreen,
-    secondary = PhosphorAmber,
-    background = CrtBlack,
-    surface = CrtSurface,
-    onPrimary = CrtBlack,
-    onBackground = Color(0xFFE6F1F5),
-    onSurface = Color(0xFFE6F1F5)
-)
+private enum class SaggaTab(val label: String) {
+    CORE("CORE"),
+    SHELL("SHELL"),
+    LOGS("LOGS")
+}
 
 class MainActivity : ComponentActivity() {
+
+    private lateinit var ptySession: PtySession
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        ptySession = PtySession(applicationContext, lifecycleScope)
+
         setContent {
-            MaterialTheme(colorScheme = SaggaColorScheme) {
+            SaggaTheme {
                 Surface(
-                    modifier = Modifier.fillMaxSize(),
-                    color = CrtBlack
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(SaggaColors.Background),
+                    color = SaggaColors.Background
                 ) {
-                    SaggaBootScreen()
+                    SaggaRootApp(ptySession = ptySession)
                 }
             }
         }
     }
+
+    override fun onDestroy() {
+        ptySession.stop()
+        super.onDestroy()
+    }
 }
 
 @Composable
-private fun SaggaBootScreen() {
-    val context = LocalContext.current
-    val memory = remember { SystemTelemetry.readMemory(context) }
-    val cores = remember { SystemTelemetry.cpuCoreCount() }
-    val rootFsInstalled = remember { LinuxRootFs.alpine(context).isInstalled() }
+private fun SaggaRootApp(ptySession: PtySession) {
+    var selectedTab by rememberSaveable { mutableStateOf(SaggaTab.CORE) }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(CrtBlack)
-            .padding(20.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+            .background(SaggaColors.Background)
+            .statusBarsPadding()
+            .navigationBarsPadding()
     ) {
-        Spacer(modifier = Modifier.height(12.dp))
-        Text(
-            text = "SAGGA_OS // NATIVE ARM64 AI CORE",
-            color = PhosphorGreen,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.Bold,
-            fontSize = 18.sp
-        )
-        Text(
-            text = "PHASE 1 BOOTSTRAP :: ZERO-X86 / ZERO-WINE",
-            color = PhosphorAmber,
-            fontFamily = FontFamily.Monospace,
-            fontSize = 12.sp
-        )
+        Box(modifier = Modifier.weight(1f)) {
+            when (selectedTab) {
+                SaggaTab.CORE -> CoreScreen()
+                SaggaTab.SHELL -> ShellScreen(ptySession = ptySession)
+                SaggaTab.LOGS -> LogsScreen()
+            }
+        }
 
-        Column(
+        // CRT Bottom Navigation Bar
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(CrtSurface, RoundedCornerShape(8.dp))
-                .border(1.dp, PhosphorGreen.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+                .background(SaggaColors.Surface)
+                .border(1.dp, SaggaColors.Border)
+                .padding(vertical = 6.dp),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = "CPU_CORES   : $cores (arm64-v8a)",
-                color = Color(0xFFE6F1F5),
-                fontFamily = FontFamily.Monospace,
-                fontSize = 13.sp
-            )
-            Text(
-                text = "RAM_USAGE   : ${memory.usedMb} MB / ${memory.totalMb} MB",
-                color = Color(0xFFE6F1F5),
-                fontFamily = FontFamily.Monospace,
-                fontSize = 13.sp
-            )
-            Text(
-                text = "ALPINE_ROOT : ${if (rootFsInstalled) "READY" else "PENDING_PHASE_2"}",
-                color = if (rootFsInstalled) PhosphorGreen else PhosphorAmber,
-                fontFamily = FontFamily.Monospace,
-                fontSize = 13.sp
-            )
-            Text(
-                text = "AI_ENDPOINT : http://127.0.0.1:8080/v1 [STANDBY]",
-                color = MutedText,
-                fontFamily = FontFamily.Monospace,
-                fontSize = 13.sp
-            )
+            SaggaTab.entries.forEach { tab ->
+                val isSelected = tab == selectedTab
+                val textColor = if (isSelected) SaggaColors.PhosphorGreen else SaggaColors.TextMuted
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clickable { selectedTab = tab }
+                        .padding(vertical = 10.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = if (isSelected) "[ ${tab.label} ]" else tab.label,
+                        color = textColor,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = if (isSelected) FontWeight.ExtraBold else FontWeight.Medium,
+                        fontSize = 13.sp
+                    )
+                }
+            }
         }
     }
 }
