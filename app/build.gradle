@@ -44,6 +44,10 @@ android {
         buildConfig true
     }
 
+    androidResources {
+        noCompress += ['gz', 'xz']
+    }
+
     packaging {
         jniLibs {
             // Required on Android 15/16 (SELinux W^X) so libllama_server.so and libproot.so

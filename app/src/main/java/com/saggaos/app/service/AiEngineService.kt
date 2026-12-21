@@ -53,6 +53,10 @@ class AiEngineService : Service() {
     private var wifiLock: WifiManager.WifiLock? = null
 
     private var activeConfig: LlamaServerConfig = LlamaServerConfig()
+    @Volatile
+    private var vulkanPipelineFailed: Boolean = false
+    @Volatile
+    private var didCpuFallback: Boolean = false
 
     override fun onCreate() {
         super.onCreate()
@@ -71,6 +75,7 @@ class AiEngineService : Service() {
             }
             ACTION_START -> {
                 val config = extractConfig(intent)
+                didCpuFallback = false
                 startEngine(config)
                 return START_STICKY
             }
@@ -94,6 +99,7 @@ class AiEngineService : Service() {
     private fun startEngine(config: LlamaServerConfig) {
         stopEngineInternal(updateStateToStopped = false)
         activeConfig = config
+        vulkanPipelineFailed = false
 
         val mem = SystemTelemetry.readMemory(this)
         AiEngineRepository.updateState {
@@ -128,7 +134,7 @@ class AiEngineService : Service() {
         acquireLocks()
 
         val command = LlamaServerBridge.buildCommand(this, config)
-        val env = LlamaServerBridge.buildEnv(this)
+        val env = LlamaServerBridge.buildEnv(this, config)
         AiEngineRepository.appendLog("[CORE] Booting: ${command.joinToString(" ")}")
 
         val launched = runCatching {
@@ -139,6 +145,11 @@ class AiEngineService : Service() {
                 tag = "LLAMA",
                 onLine = { rawLine ->
                     AiEngineRepository.appendLog("[LLAMA] $rawLine")
+                    if (rawLine.contains("createComputePipeline", ignoreCase = true) ||
+                        rawLine.contains("compute pipeline creation failed", ignoreCase = true)
+                    ) {
+                        vulkanPipelineFailed = true
+                    }
                     parseTokensPerSecond(rawLine)?.let { tps ->
                         AiEngineRepository.updateState { it.copy(tokensPerSecond = tps) }
                     }
@@ -146,18 +157,31 @@ class AiEngineService : Service() {
                 onExit = { exitCode ->
                     val wasExpected = serverHandle == null
                     if (!wasExpected) {
-                        AiEngineRepository.appendLog("[CORE] libllama_server.so terminated (code=$exitCode)")
-                        AiEngineRepository.updateState {
-                            it.copy(
-                                status = if (exitCode == 0) EngineStatus.STOPPED else EngineStatus.ERROR,
-                                pid = -1,
-                                processRssMb = 0L,
-                                errorMessage = if (exitCode == 0) null else "llama-server exited with code $exitCode"
+                        val shouldFallbackToCpu = !didCpuFallback &&
+                            config.gpuLayers > 0 &&
+                            (exitCode == 134 || vulkanPipelineFailed)
+
+                        if (shouldFallbackToCpu) {
+                            didCpuFallback = true
+                            AiEngineRepository.appendLog(
+                                "[CORE] Vulkan pipeline unsupported on Adreno, falling back to CPU (--device none)"
                             )
+                            val cpuConfig = config.copy(gpuLayers = 0)
+                            startEngine(cpuConfig)
+                        } else {
+                            AiEngineRepository.appendLog("[CORE] libllama_server.so terminated (code=$exitCode)")
+                            AiEngineRepository.updateState {
+                                it.copy(
+                                    status = if (exitCode == 0) EngineStatus.STOPPED else EngineStatus.ERROR,
+                                    pid = -1,
+                                    processRssMb = 0L,
+                                    errorMessage = if (exitCode == 0) null else "llama-server exited with code $exitCode"
+                                )
+                            }
+                            releaseLocks()
+                            stopForegroundCompat()
+                            stopSelf()
                         }
-                        releaseLocks()
-                        stopForegroundCompat()
-                        stopSelf()
                     }
                 }
             )

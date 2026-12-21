@@ -49,7 +49,7 @@ object LlamaServerBridge {
 
     fun buildCommand(context: Context, config: LlamaServerConfig): List<String> {
         require(config.modelPath.isNotBlank()) { "GGUF model path must not be blank." }
-        return listOf(
+        val args = mutableListOf(
             binaryFile(context).absolutePath,
             "-m", config.modelPath,
             "-ngl", config.gpuLayers.toString(),
@@ -58,12 +58,29 @@ object LlamaServerBridge {
             "--host", config.host,
             "--port", config.port.toString()
         )
+        // Explicitly disable Vulkan backend when running CPU-only so llama-server never
+        // initializes Adreno compute pipelines on Oryon CPU runs.
+        if (config.gpuLayers <= 0) {
+            args.add("--device")
+            args.add("none")
+        }
+        return args
     }
 
-    fun buildEnv(context: Context): EnvVars =
-        EnvVars()
+    fun buildEnv(context: Context, config: LlamaServerConfig = LlamaServerConfig()): EnvVars {
+        val env = EnvVars()
             .put("LD_LIBRARY_PATH", context.applicationInfo.nativeLibraryDir)
-            .put("GGML_VK_VISIBLE_DEVICES", "0")
+
+        if (config.gpuLayers <= 0) {
+            env.put("GGML_VK_VISIBLE_DEVICES", "")
+        } else {
+            env.put("GGML_VK_VISIBLE_DEVICES", "0")
+            // Adreno Vulkan compatibility workarounds (cooperative matrix & fp16 compute pipelines)
+            env.put("GGML_VK_DISABLE_COOPMAT", "1")
+            env.put("GGML_VK_DISABLE_F16", "1")
+        }
+        return env
+    }
 
     suspend fun checkHealth(config: LlamaServerConfig): Boolean = withContext(Dispatchers.IO) {
         runCatching {

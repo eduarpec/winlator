@@ -42,7 +42,7 @@ class LinuxRootFs private constructor(val rootDir: File) {
             context = context,
             assetPath = assetName,
             destinationDir = rootDir,
-            compression = TarExtractor.Compression.GZIP,
+            compression = TarExtractor.Compression.AUTO,
             onEntryExtracted = onProgress
         )
 

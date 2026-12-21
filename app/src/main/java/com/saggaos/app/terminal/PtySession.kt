@@ -64,7 +64,8 @@ class PtySession(
 
             val rootFsResult = ProotBridge.ensureRootFsReady(context)
             val rootFs = rootFsResult.getOrElse { err ->
-                val msg = "Failed to extract Alpine rootfs: ${err.message}"
+                val detail = "${err.javaClass.simpleName}: ${err.message}"
+                val msg = "Failed to extract Alpine rootfs ($detail)"
                 appendLine("\u001B[31m[ERR]\u001B[0m $msg")
                 AiEngineRepository.appendLog("[PROOT:ERR] $msg")
                 _state.value = ShellState.ERROR
