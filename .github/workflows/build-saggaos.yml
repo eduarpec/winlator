@@ -1,0 +1,100 @@
+name: Build SaggaOS ARM64 Vulkan APK
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  build-saggaos:
+    name: Build SaggaOS (arm64-v8a + Vulkan + Alpine)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Install native build dependencies (cmake, ninja, glslc)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build \
+            cmake \
+            glslc \
+            curl \
+            dpkg
+          cmake --version
+          ninja --version
+          glslc --version
+
+      - name: Install Android NDK r27c and SDK 35
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          yes | "${SDKMANAGER}" --licenses >/dev/null || true
+          "${SDKMANAGER}" --install \
+            "ndk;27.2.12479018" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "${GITHUB_ENV}"
+          echo "ANDROID_NDK_HOME=${SDK_ROOT}/ndk/27.2.12479018" >> "${GITHUB_ENV}"
+
+      - name: Build libllama_server.so (NDK r27c + ARM64 + Vulkan)
+        run: |
+          chmod +x scripts/build_llama_android.sh
+          ./scripts/build_llama_android.sh
+
+      - name: Fetch libproot.so runtime (arm64-v8a)
+        run: |
+          chmod +x scripts/fetch_proot_android.sh
+          ./scripts/fetch_proot_android.sh
+
+      - name: Build libsagga_pty.so (JNI /dev/ptmx bridge)
+        run: |
+          chmod +x scripts/build_pty_android.sh
+          ./scripts/build_pty_android.sh
+
+      - name: Ensure Alpine ARM64 minirootfs asset
+        run: |
+          if [[ ! -s app/src/main/assets/alpine-minirootfs-aarch64.tar.gz ]]; then
+            chmod +x scripts/fetch_alpine_rootfs.sh
+            ./scripts/fetch_alpine_rootfs.sh
+          fi
+
+      - name: Verify required native binaries and Alpine rootfs
+        run: |
+          REQUIRED_FILES=(
+            "app/src/main/jniLibs/arm64-v8a/libllama_server.so"
+            "app/src/main/jniLibs/arm64-v8a/libproot.so"
+            "app/src/main/jniLibs/arm64-v8a/libsagga_pty.so"
+            "app/src/main/assets/alpine-minirootfs-aarch64.tar.gz"
+          )
+          for f in "${REQUIRED_FILES[@]}"; do
+            if [[ ! -s "${f}" ]]; then
+              echo "ERROR: Missing or empty required artifact: ${f}" >&2
+              exit 1
+            fi
+          done
+          ls -lh app/src/main/jniLibs/arm64-v8a/ app/src/main/assets/
+
+      - name: Build SaggaOS Debug APK
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Upload SaggaOS-arm64-vulkan APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SaggaOS-arm64-vulkan
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 30

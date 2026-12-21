@@ -9,7 +9,6 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORK_DIR="${ROOT_DIR}/.native-build"
 LLAMA_DIR="${WORK_DIR}/llama.cpp"
 BUILD_DIR="${WORK_DIR}/build-llama-arm64-vulkan"
-HOST_SHADERS_DIR="${WORK_DIR}/build-vulkan-shaders-gen"
 OUT_LIB="${ROOT_DIR}/app/src/main/jniLibs/arm64-v8a/libllama_server.so"
 
 LLAMA_CPP_REPO="${LLAMA_CPP_REPO:-https://github.com/ggml-org/llama.cpp.git}"
@@ -24,10 +23,16 @@ if [[ -z "${NDK_DIR}" ]]; then
     exit 1
 fi
 TOOLCHAIN_FILE="${NDK_DIR}/build/cmake/android.toolchain.cmake"
-if [[ ! -f "${TOOLCHAIN_FILE}" ]]; then
-    echo "ERROR: CMake toolchain not found at ${TOOLCHAIN_FILE}" >&2
-    exit 1
-fi
+SYSROOT="${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
+VULKAN_INCLUDE="${SYSROOT}/usr/include"
+VULKAN_LIB="${SYSROOT}/usr/lib/aarch64-linux-android/${ANDROID_API}/libvulkan.so"
+
+for f in "${TOOLCHAIN_FILE}" "${VULKAN_LIB}"; do
+    if [[ ! -f "${f}" ]]; then
+        echo "ERROR: Required NDK file not found: ${f}" >&2
+        exit 1
+    fi
+done
 
 for cmd in cmake ninja glslc git; do
     if ! command -v "${cmd}" >/dev/null 2>&1; then
@@ -48,20 +53,8 @@ else
     echo "[SaggaOS] Reusing existing llama.cpp checkout at ${LLAMA_DIR}"
 fi
 
-# Step 1: Build host vulkan-shaders-gen tool required for cross-compiling GGML Vulkan shaders
-echo "[SaggaOS] Building host vulkan-shaders-gen..."
-cmake -S "${LLAMA_DIR}/ggml/src/ggml-vulkan/vulkan-shaders" -B "${HOST_SHADERS_DIR}" \
-    -G Ninja \
-    -DCMAKE_BUILD_TYPE=Release
-cmake --build "${HOST_SHADERS_DIR}" --parallel "${NPROC}"
-
-VULKAN_SHADERS_GEN="$(find "${HOST_SHADERS_DIR}" -maxdepth 2 -type f -name 'vulkan-shaders-gen' -executable | head -n 1)"
-if [[ -z "${VULKAN_SHADERS_GEN}" ]]; then
-    echo "ERROR: Failed to locate built vulkan-shaders-gen binary." >&2
-    exit 1
-fi
-
-# Step 2: Cross-compile static llama-server for Android arm64-v8a + Vulkan
+# Cross-compile static llama-server for Android arm64-v8a + Vulkan
+# Note: llama.cpp automatically builds host vulkan-shaders-gen via ExternalProject_Add when cross-compiling.
 echo "[SaggaOS] Configuring llama-server (arm64-v8a, android-${ANDROID_API}, Vulkan ON)..."
 cmake -S "${LLAMA_DIR}" -B "${BUILD_DIR}" \
     -G Ninja \
@@ -76,9 +69,9 @@ cmake -S "${LLAMA_DIR}" -B "${BUILD_DIR}" \
     -DGGML_VULKAN=ON \
     -DGGML_OPENMP=OFF \
     -DGGML_LLAMAFILE=OFF \
+    -DVulkan_INCLUDE_DIR="${VULKAN_INCLUDE}" \
+    -DVulkan_LIBRARY="${VULKAN_LIB}" \
     -DVulkan_GLSLC_EXECUTABLE="${GLSLC_BIN}" \
-    -DGGML_VULKAN_SHADERS_GEN_TOOLCHAIN="" \
-    -DVULKAN_SHADERS_GEN="${VULKAN_SHADERS_GEN}" \
     -DLLAMA_BUILD_SERVER=ON \
     -DLLAMA_BUILD_TESTS=OFF \
     -DLLAMA_BUILD_EXAMPLES=OFF \
