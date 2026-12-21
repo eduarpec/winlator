@@ -1,5 +1,6 @@
 /*
- * SaggaOS — Private Local Models Manager (Exportable Module for Axis)
+ * SaggaOS — Private Local Models Manager & Hugging Face Direct Downloader
+ * Exportable Module for Open Axis / Axis
  * License: LGPL-2.1 (see LICENSE in repository root)
  */
 package com.saggaos.app.core.models_manager
@@ -8,10 +9,18 @@ import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import com.saggaos.app.core.PosixFileUtils
+import com.saggaos.app.service.AiEngineRepository
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -19,7 +28,11 @@ import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 enum class ModelFamily(val dirName: String, val displayName: String) {
     LLAMA("llama", "Llama"),
@@ -81,11 +94,50 @@ data class ModelImportProgress(
 }
 
 /**
+ * Editable Hugging Face catalog entry for direct download into <filesDir>/sagga_models/<family>/.
+ */
+data class HfCatalogEntry(
+    val key: String,
+    val title: String,
+    val family: ModelFamily,
+    val recommendedQuant: String,
+    val estimatedSize: String,
+    val defaultUrl: String,
+    val defaultFileName: String
+)
+
+enum class DownloadStatus {
+    DOWNLOADING,
+    FAILED,
+    CANCELLED
+}
+
+data class ModelDownloadState(
+    val key: String,
+    val fileName: String,
+    val family: ModelFamily,
+    val downloadedBytes: Long = 0L,
+    val totalBytes: Long = -1L,
+    val status: DownloadStatus = DownloadStatus.DOWNLOADING,
+    val errorMessage: String? = null
+) {
+    val progressFraction: Float
+        get() = if (totalBytes > 0L) (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
+
+    val progressPercent: Int
+        get() = (progressFraction * 100f).toInt().coerceIn(0, 100)
+
+    val downloadedMb: Long get() = downloadedBytes / (1024L * 1024L)
+    val totalMb: Long get() = if (totalBytes > 0L) totalBytes / (1024L * 1024L) else -1L
+}
+
+/**
  * Manages local .gguf / .bin models inside <app_files>/sagga_models/<family>/
- * so the APK remains lightweight and models can be swapped cleanly by the orchestrator.
+ * with direct Hugging Face HTTP download (redirect-safe, atomic .part rename) and SAF import.
  */
 class ModelsManager(private val context: Context) {
 
+    private val managerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val modelsRootDir = File(context.filesDir, MODELS_DIR_NAME)
     private val indexFile = File(modelsRootDir, INDEX_FILE_NAME)
 
@@ -97,6 +149,13 @@ class ModelsManager(private val context: Context) {
 
     private val _importProgress = MutableStateFlow<ModelImportProgress?>(null)
     val importProgress: StateFlow<ModelImportProgress?> = _importProgress.asStateFlow()
+
+    private val _downloads = MutableStateFlow<Map<String, ModelDownloadState>>(emptyMap())
+    val downloads: StateFlow<Map<String, ModelDownloadState>> = _downloads.asStateFlow()
+
+    private val activeDownloadJobs = ConcurrentHashMap<String, Job>()
+
+    val catalog: List<HfCatalogEntry> = DEFAULT_HF_CATALOG
 
     val activeModel: LocalModel?
         get() = _models.value.firstOrNull { it.id == _activeModelId.value }
@@ -117,6 +176,212 @@ class ModelsManager(private val context: Context) {
         saveIndex(merged, resolvedActiveId)
     }
 
+    /**
+     * Starts a background Hugging Face download into <filesDir>/sagga_models/<family>/<file>.
+     * Follows 301/302/303/307/308 redirects, writes to .part, and atomically renames on finish.
+     */
+    fun startDownload(
+        entryKey: String,
+        rawUrl: String,
+        family: ModelFamily,
+        fallbackFileName: String
+    ) {
+        val trimmedUrl = rawUrl.trim()
+        if (trimmedUrl.isBlank() || (!trimmedUrl.startsWith("https://") && !trimmedUrl.startsWith("http://"))) {
+            val err = "URL inválida. Pega un enlace directo https://huggingface.co/.../resolve/main/...gguf"
+            AiEngineRepository.appendLog("[MODELS:ERR] ($entryKey) $err")
+            _downloads.update {
+                it + (entryKey to ModelDownloadState(
+                    key = entryKey,
+                    fileName = fallbackFileName,
+                    family = family,
+                    status = DownloadStatus.FAILED,
+                    errorMessage = err
+                ))
+            }
+            return
+        }
+
+        // Cancel any previous job for this entry
+        activeDownloadJobs[entryKey]?.cancel()
+
+        val resolvedName = extractFileNameFromUrl(trimmedUrl, fallbackFileName)
+        val safeFileName = resolvedName.replace(Regex("[^A-Za-z0-9._-]"), "_")
+
+        val job = managerScope.launch {
+            ensureDirectoryStructure()
+            val familyDir = File(modelsRootDir, family.dirName).apply { mkdirs() }
+            val destFile = File(familyDir, safeFileName)
+            val partFile = File(familyDir, "$safeFileName.part")
+
+            _downloads.update {
+                it + (entryKey to ModelDownloadState(
+                    key = entryKey,
+                    fileName = safeFileName,
+                    family = family,
+                    downloadedBytes = 0L,
+                    totalBytes = -1L,
+                    status = DownloadStatus.DOWNLOADING,
+                    errorMessage = null
+                ))
+            }
+            AiEngineRepository.appendLog("[MODELS] Starting HF download: $safeFileName -> ${family.dirName}/")
+
+            var connection: HttpURLConnection? = null
+            try {
+                connection = openWithRedirects(trimmedUrl)
+                val statusCode = connection.responseCode
+                if (statusCode !in 200..299) {
+                    throw IOException("HTTP $statusCode ${connection.responseMessage.orEmpty()}".trim())
+                }
+
+                val totalBytes = connection.contentLengthLong
+                var downloaded = 0L
+                var lastEmitMs = 0L
+
+                _downloads.update {
+                    it + (entryKey to ModelDownloadState(
+                        key = entryKey,
+                        fileName = safeFileName,
+                        family = family,
+                        downloadedBytes = 0L,
+                        totalBytes = totalBytes,
+                        status = DownloadStatus.DOWNLOADING
+                    ))
+                }
+
+                BufferedInputStream(connection.inputStream, COPY_BUFFER_SIZE).use { bis ->
+                    BufferedOutputStream(FileOutputStream(partFile), COPY_BUFFER_SIZE).use { bos ->
+                        val buffer = ByteArray(COPY_BUFFER_SIZE)
+                        var read: Int
+                        while (bis.read(buffer).also { read = it } != -1) {
+                            ensureActive()
+                            bos.write(buffer, 0, read)
+                            downloaded += read
+
+                            val now = System.currentTimeMillis()
+                            if (now - lastEmitMs >= 150L) {
+                                lastEmitMs = now
+                                _downloads.update { map ->
+                                    map + (entryKey to ModelDownloadState(
+                                        key = entryKey,
+                                        fileName = safeFileName,
+                                        family = family,
+                                        downloadedBytes = downloaded,
+                                        totalBytes = totalBytes,
+                                        status = DownloadStatus.DOWNLOADING
+                                    ))
+                                }
+                            }
+                        }
+                        bos.flush()
+                    }
+                }
+
+                if (destFile.exists()) destFile.delete()
+                if (!partFile.renameTo(destFile)) {
+                    throw IOException("Atomic rename failed for ${destFile.absolutePath}")
+                }
+
+                val model = LocalModel(
+                    id = "${family.dirName}/$safeFileName",
+                    displayName = deriveDisplayName(safeFileName, family),
+                    fileName = safeFileName,
+                    absolutePath = destFile.absolutePath,
+                    family = family,
+                    sizeBytes = destFile.length(),
+                    status = ModelStatus.READY,
+                    importedAtMs = System.currentTimeMillis()
+                )
+
+                val updated = _models.value.filterNot { it.id == model.id } + model
+                _models.value = updated.sortedByDescending { it.importedAtMs }
+                _activeModelId.value = model.id
+                saveIndex(_models.value, model.id)
+
+                _downloads.update { it - entryKey }
+                AiEngineRepository.appendLog(
+                    "[MODELS] Downloaded & indexed ${model.fileName} (${model.formattedSize}) in ${family.dirName}/"
+                )
+            } catch (_: CancellationException) {
+                if (partFile.exists()) partFile.delete()
+                _downloads.update {
+                    it + (entryKey to ModelDownloadState(
+                        key = entryKey,
+                        fileName = safeFileName,
+                        family = family,
+                        status = DownloadStatus.CANCELLED,
+                        errorMessage = "Descarga cancelada."
+                    ))
+                }
+                AiEngineRepository.appendLog("[MODELS] Download cancelled: $safeFileName")
+            } catch (e: Exception) {
+                if (partFile.exists()) partFile.delete()
+                val errMsg = "${e.javaClass.simpleName}: ${e.message ?: "Error de red"}"
+                _downloads.update {
+                    it + (entryKey to ModelDownloadState(
+                        key = entryKey,
+                        fileName = safeFileName,
+                        family = family,
+                        status = DownloadStatus.FAILED,
+                        errorMessage = errMsg
+                    ))
+                }
+                AiEngineRepository.appendLog("[MODELS:ERR] Download failed ($safeFileName): $errMsg")
+            } finally {
+                connection?.disconnect()
+                activeDownloadJobs.remove(entryKey)
+            }
+        }
+
+        activeDownloadJobs[entryKey] = job
+    }
+
+    fun cancelDownload(entryKey: String) {
+        activeDownloadJobs[entryKey]?.cancel()
+        activeDownloadJobs.remove(entryKey)
+    }
+
+    fun dismissDownloadState(entryKey: String) {
+        _downloads.update { it - entryKey }
+    }
+
+    private fun openWithRedirects(initialUrl: String): HttpURLConnection {
+        var currentUrl = initialUrl
+        for (hop in 0 until MAX_REDIRECTS) {
+            val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = false
+                requestMethod = "GET"
+                connectTimeout = 15_000
+                readTimeout = 60_000
+                setRequestProperty("User-Agent", "SaggaOS-Android/1.0 (ARM64)")
+                setRequestProperty("Accept", "*/*")
+            }
+            val code = conn.responseCode
+            if (code in listOf(301, 302, 303, 307, 308)) {
+                val location = conn.getHeaderField("Location")
+                conn.disconnect()
+                if (location.isNullOrBlank()) {
+                    throw IOException("Redirect ($code) missing Location header")
+                }
+                currentUrl = URL(URL(currentUrl), location).toString()
+                continue
+            }
+            return conn
+        }
+        throw IOException("Too many HTTP redirects (>$MAX_REDIRECTS) from Hugging Face")
+    }
+
+    private fun extractFileNameFromUrl(url: String, fallback: String): String {
+        val cleanPath = url.substringBefore('?').substringBefore('#')
+        val candidate = cleanPath.substringAfterLast('/')
+        return if (candidate.endsWith(".gguf", true) || candidate.endsWith(".bin", true)) {
+            candidate
+        } else {
+            fallback
+        }
+    }
+
     suspend fun importModelFromUri(
         uri: Uri,
         overrideFamily: ModelFamily? = null
@@ -129,17 +394,17 @@ class ModelsManager(private val context: Context) {
 
             val lower = rawName.lowercase(Locale.US)
             require(lower.endsWith(".gguf") || lower.endsWith(".bin")) {
-                "Unsupported file format: $rawName (expected .gguf or .bin)"
+                "Formato no soportado: $rawName (se esperaba .gguf o .bin)"
             }
 
             val family = overrideFamily ?: ModelFamily.detectFromFileName(rawName)
             val familyDir = File(modelsRootDir, family.dirName).apply { mkdirs() }
             val safeFileName = rawName.replace(Regex("[^A-Za-z0-9._-]"), "_")
             val destFile = File(familyDir, safeFileName)
-            val tempFile = File(familyDir, "$safeFileName.importing")
+            val tempFile = File(familyDir, "$safeFileName.part")
 
             val input = context.contentResolver.openInputStream(uri)
-                ?: error("Unable to open selected model stream.")
+                ?: error("No se pudo abrir el archivo seleccionado.")
 
             var copied = 0L
             try {
@@ -157,7 +422,7 @@ class ModelsManager(private val context: Context) {
                 }
                 if (destFile.exists()) destFile.delete()
                 if (!tempFile.renameTo(destFile)) {
-                    error("Failed to finalize imported model at ${destFile.absolutePath}")
+                    error("Error al finalizar la importación en ${destFile.absolutePath}")
                 }
             } finally {
                 if (tempFile.exists()) tempFile.delete()
@@ -227,7 +492,7 @@ class ModelsManager(private val context: Context) {
             }
         }
 
-        // Also scan legacy filesDir/models/ if user imported models before restructuring
+        // Migrate any legacy filesDir/models/ files into sagga_models/<family>/
         val legacyDir = File(context.filesDir, "models")
         if (legacyDir.isDirectory) {
             legacyDir.listFiles()?.forEach { file ->
@@ -339,5 +604,45 @@ class ModelsManager(private val context: Context) {
         const val MODELS_DIR_NAME = "sagga_models"
         private const val INDEX_FILE_NAME = "models_index.json"
         private const val COPY_BUFFER_SIZE = 256 * 1024
+        private const val MAX_REDIRECTS = 10
+
+        val DEFAULT_HF_CATALOG: List<HfCatalogEntry> = listOf(
+            HfCatalogEntry(
+                key = "qwen_1_5",
+                title = "Qwen 1.5 1.8B Chat",
+                family = ModelFamily.QWEN_1_5,
+                recommendedQuant = "Q4_K_M",
+                estimatedSize = "~1.15 GB",
+                defaultUrl = "https://huggingface.co/Qwen/Qwen1.5-1.8B-Chat-GGUF/resolve/main/qwen1_5-1_8b-chat-q4_k_m.gguf",
+                defaultFileName = "qwen1_5-1_8b-chat-q4_k_m.gguf"
+            ),
+            HfCatalogEntry(
+                key = "qwen_3_5",
+                title = "Qwen 3.5 (Editable HF URL)",
+                family = ModelFamily.QWEN_3_5,
+                recommendedQuant = "Q4_K_M",
+                estimatedSize = "~2.5 GB",
+                defaultUrl = "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf",
+                defaultFileName = "qwen3_5-q4_k_m.gguf"
+            ),
+            HfCatalogEntry(
+                key = "llama",
+                title = "Llama 3.2 3B Instruct",
+                family = ModelFamily.LLAMA,
+                recommendedQuant = "Q4_K_M",
+                estimatedSize = "~2.0 GB",
+                defaultUrl = "https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/main/Llama-3.2-3B-Instruct-Q4_K_M.gguf",
+                defaultFileName = "Llama-3.2-3B-Instruct-Q4_K_M.gguf"
+            ),
+            HfCatalogEntry(
+                key = "custom_hf",
+                title = "Custom Hugging Face GGUF",
+                family = ModelFamily.OTHER,
+                recommendedQuant = "Q4_K_M",
+                estimatedSize = "Custom",
+                defaultUrl = "",
+                defaultFileName = "custom-model-q4_k_m.gguf"
+            )
+        )
     }
 }
