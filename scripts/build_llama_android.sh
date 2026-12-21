@@ -24,8 +24,9 @@ if [[ -z "${NDK_DIR}" ]]; then
 fi
 TOOLCHAIN_FILE="${NDK_DIR}/build/cmake/android.toolchain.cmake"
 SYSROOT="${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
-VULKAN_INCLUDE="${SYSROOT}/usr/include"
 VULKAN_LIB="${SYSROOT}/usr/lib/aarch64-linux-android/${ANDROID_API}/libvulkan.so"
+VULKAN_HEADERS_DIR="${WORK_DIR}/Vulkan-Headers"
+VULKAN_INCLUDE="${VULKAN_HEADERS_DIR}/include"
 
 for f in "${TOOLCHAIN_FILE}" "${VULKAN_LIB}"; do
     if [[ ! -f "${f}" ]]; then
@@ -46,6 +47,14 @@ NPROC="$(nproc 2>/dev/null || echo 4)"
 
 mkdir -p "${WORK_DIR}" "$(dirname "${OUT_LIB}")"
 
+# Android NDK sysroot ships C headers (vulkan.h) without C++ bindings (vulkan.hpp).
+# Fetch header-only KhronosGroup/Vulkan-Headers so ggml-vulkan compiles cleanly.
+if [[ ! -f "${VULKAN_INCLUDE}/vulkan/vulkan.hpp" ]]; then
+    echo "[SaggaOS] Cloning KhronosGroup/Vulkan-Headers..."
+    rm -rf "${VULKAN_HEADERS_DIR}"
+    git clone --depth 1 https://github.com/KhronosGroup/Vulkan-Headers.git "${VULKAN_HEADERS_DIR}"
+fi
+
 if [[ ! -d "${LLAMA_DIR}/.git" ]]; then
     echo "[SaggaOS] Cloning llama.cpp (${LLAMA_CPP_REF})..."
     git clone --depth 1 --branch "${LLAMA_CPP_REF}" "${LLAMA_CPP_REPO}" "${LLAMA_DIR}"
@@ -64,7 +73,7 @@ cmake -S "${LLAMA_DIR}" -B "${BUILD_DIR}" \
     -DANDROID_STL=c++_static \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_C_FLAGS="${CPU_FLAGS} -O3" \
-    -DCMAKE_CXX_FLAGS="${CPU_FLAGS} -O3" \
+    -DCMAKE_CXX_FLAGS="${CPU_FLAGS} -O3 -I${VULKAN_INCLUDE}" \
     -DBUILD_SHARED_LIBS=OFF \
     -DGGML_VULKAN=ON \
     -DGGML_OPENMP=OFF \
