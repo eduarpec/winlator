@@ -2,6 +2,7 @@ plugins {
     id 'com.android.application'
     id 'org.jetbrains.kotlin.android'
     id 'org.jetbrains.kotlin.plugin.compose'
+    id 'org.jetbrains.kotlin.plugin.serialization'
 }
 
 android {
@@ -12,8 +13,8 @@ android {
         applicationId 'com.saggaos.app'
         minSdk 28
         targetSdk 35
-        versionCode 1
-        versionName '0.1.0-phase1'
+        versionCode 2
+        versionName '2.0.0-beta'
 
         ndk {
             abiFilters 'arm64-v8a'
@@ -50,8 +51,8 @@ android {
 
     packaging {
         jniLibs {
-            // Required on Android 15/16 (SELinux W^X) so libllama_server.so and libproot.so
-            // are extracted to nativeLibraryDir and executable without root.
+            // Required on Android 15/16 (SELinux W^X / PROT_EXEC) for libzproot.so,
+            // libproot.so, and libllama_server.so extracted into nativeLibraryDir.
             useLegacyPackaging = true
         }
         resources {
@@ -78,8 +79,9 @@ dependencies {
     implementation 'androidx.compose.material3:material3'
     debugImplementation 'androidx.compose.ui:ui-tooling'
 
-    // Coroutines & StateFlow
+    // Coroutines & Kotlinx Serialization (saggaOS beta 2.0 core)
     implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0'
+    implementation 'org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3'
 
     // POSIX tar.gz / tar.xz rootfs extraction (preserved from Winlator core)
     implementation 'org.apache.commons:commons-compress:1.27.1'

@@ -42,16 +42,16 @@ import com.saggaos.app.core.orchestrator.SaggaOrchestrator
 import com.saggaos.app.terminal.PtySession
 import com.saggaos.app.ui.chat.ChatScreen
 import com.saggaos.app.ui.models.ModelsScreen
-import com.saggaos.app.ui.screens.LogsScreen
 import com.saggaos.app.ui.screens.ShellScreen
+import com.saggaos.app.ui.screens.SystemScreen
 import com.saggaos.app.ui.theme.SaggaColors
 import com.saggaos.app.ui.theme.SaggaTheme
 
 private enum class SaggaTab(val label: String) {
-    AXIS("Axis"),
+    AXIS("Agent"),
     MODELS("Models"),
     LINUX("Linux"),
-    LOGS("Logs")
+    SYSTEM("System")
 }
 
 class MainActivity : ComponentActivity() {
@@ -106,7 +106,7 @@ private fun SaggaRootApp(
                 SaggaTab.AXIS -> ChatScreen(orchestrator = orchestrator)
                 SaggaTab.MODELS -> ModelsScreen(modelsManager = orchestrator.modelsManager)
                 SaggaTab.LINUX -> ShellScreen(ptySession = ptySession)
-                SaggaTab.LOGS -> LogsScreen()
+                SaggaTab.SYSTEM -> SystemScreen(agentRegistry = orchestrator.agentRegistry)
             }
         }
 
