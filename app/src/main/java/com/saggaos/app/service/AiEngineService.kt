@@ -46,7 +46,13 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.ServerSocket
 import java.util.Locale
+import java.util.concurrent.TimeUnit
+import android.system.Os
+import android.system.OsConstants
 
 class AiEngineService : Service() {
 
@@ -72,6 +78,17 @@ class AiEngineService : Service() {
     private var didCompatFlagRetry: Boolean = false
     @Volatile
     private var didModelFailover: Boolean = false
+    @Volatile
+    private var httpServerFailed: Boolean = false
+
+    /** Monotonic id of the current llama-server spawn; stale onExit callbacks are ignored. */
+    @Volatile
+    private var launchGeneration: Long = 0L
+    @Volatile
+    private var engineJob: Job? = null
+    @Volatile
+    private var restartAttempts: Int = 0
+    private val restartBackoff = BackoffReconnector(initialDelayMs = 1_000L, maxDelayMs = 16_000L)
 
     override fun onCreate() {
         super.onCreate()
@@ -91,6 +108,7 @@ class AiEngineService : Service() {
                 AiEngineRepository.appendLog(
                     if (isUnload) "[CORE] Unloading active model to reclaim RAM..." else "[CORE] HALT requested by user."
                 )
+                engineJob?.cancel()
                 serviceScope.launch {
                     if (isUnload && activeConfig.modelPath.isNotBlank()) {
                         LlamaServerBridge.requestUnload(activeConfig)
@@ -101,10 +119,21 @@ class AiEngineService : Service() {
             }
             ACTION_START -> {
                 val config = extractConfig(intent)
+                // Promote immediately: guard/preflight below may take seconds and
+                // startForegroundService() must be honoured within the FGS deadline.
+                promoteForeground(buildNotification(AiEngineRepository.state.value))
+                AiEngineRepository.updateState {
+                    it.copy(status = EngineStatus.BOOTING, config = config, errorMessage = null)
+                }
                 didCpuFallback = false
                 didCompatFlagRetry = false
                 didModelFailover = config.isFallback
-                startEngine(config, useApiKeyFlag = true, useNoWebUiFlag = true)
+                restartAttempts = 0
+                restartBackoff.reset()
+                engineJob?.cancel()
+                engineJob = serviceScope.launch {
+                    startEngine(config, useApiKeyFlag = true, useNoWebUiFlag = true)
+                }
                 return START_STICKY
             }
             else -> {
@@ -124,6 +153,7 @@ class AiEngineService : Service() {
         super.onDestroy()
     }
 
+    @Synchronized
     private fun startEngine(
         requestedConfig: LlamaServerConfig,
         useApiKeyFlag: Boolean,
@@ -213,10 +243,15 @@ class AiEngineService : Service() {
             return
         }
 
-        if (config.modelPath.isBlank() || !File(config.modelPath).isFile) {
-            if (!tryFailoverToResidentFallback(config, "Primary GGUF missing: ${config.modelPath}")) {
-                failEngine("Invalid or inaccessible GGUF model path: ${config.modelPath}")
+        modelPreflightError(config)?.let { reason ->
+            if (!tryFailoverToResidentFallback(config, reason)) {
+                failEngine(reason)
             }
+            return
+        }
+
+        bindPreflightError(config)?.let { reason ->
+            failEngine(reason)
             return
         }
 
@@ -234,6 +269,8 @@ class AiEngineService : Service() {
         }.joinToString(" ")
         AiEngineRepository.appendLog("[CORE] Booting: $redactedCmd")
 
+        httpServerFailed = false
+        val generation = ++launchGeneration
         val launched = runCatching {
             processRunner.launch(
                 command = command,
@@ -242,19 +279,26 @@ class AiEngineService : Service() {
                 tag = "LLAMA",
                 onLine = { rawLine ->
                     AiEngineRepository.appendLog("[LLAMA] $rawLine")
-                    if (isAdrenoVulkanCrashLine(rawLine)) {
-                        vulkanPipelineFailed = true
-                    }
-                    if (isUnsupportedCliFlagLine(rawLine)) {
-                        cliFlagUnsupported = true
+                    if (generation == launchGeneration) {
+                        if (isAdrenoVulkanCrashLine(rawLine)) {
+                            vulkanPipelineFailed = true
+                        }
+                        if (isUnsupportedCliFlagLine(rawLine)) {
+                            cliFlagUnsupported = true
+                        }
+                        if (isHttpServerErrorLine(rawLine)) {
+                            httpServerFailed = true
+                        }
                     }
                     parseTokensPerSecond(rawLine)?.let { tps ->
                         AiEngineRepository.updateState { it.copy(tokensPerSecond = tps) }
                     }
                 },
                 onExit = { exitCode ->
-                    val wasExpected = serverHandle == null
-                    if (!wasExpected) {
+                    // A killed predecessor exits *after* the new handle is installed; without the
+                    // generation check its exit re-triggered startEngine -> self-sustaining loop.
+                    if (generation == launchGeneration) {
+                        serverHandle = null
                         handleUnexpectedExit(config, exitCode, useApiKeyFlag, useNoWebUiFlag)
                     }
                 }
@@ -262,6 +306,10 @@ class AiEngineService : Service() {
         }
 
         launched.onSuccess { handle ->
+            if (generation != launchGeneration || !handle.process.isAlive) {
+                // Died before we could install it: onExit already (or will) handle the exit.
+                return
+            }
             serverHandle = handle
             AiEngineRepository.updateState { it.copy(pid = handle.pid) }
             startTelemetryLoop(config, handle.pid)
@@ -270,6 +318,29 @@ class AiEngineService : Service() {
                 failEngine("Failed to spawn libllama_server.so: ${err.message}")
             }
         }
+    }
+
+    /**
+     * Bounded supervisor restart: exponential backoff (1s,2s,4s,8s) and at most
+     * [MAX_RESTART_ATTEMPTS] automatic restarts per user Start. Returns false (and fails the
+     * engine) once the budget is exhausted, so a crashing llama-server can never loop forever.
+     */
+    private fun scheduleRestart(reason: String, restart: () -> Unit): Boolean {
+        if (restartAttempts >= MAX_RESTART_ATTEMPTS) {
+            failEngine("llama-server gave up after $restartAttempts restarts. Last error: $reason")
+            return false
+        }
+        restartAttempts++
+        val delayMs = restartBackoff.nextDelayMs(applyJitter = false)
+        AiEngineRepository.appendLog(
+            "[CORE] Restart $restartAttempts/$MAX_RESTART_ATTEMPTS in ${delayMs}ms ($reason)"
+        )
+        AiEngineRepository.updateState { it.copy(status = EngineStatus.BOOTING, pid = -1, errorMessage = null) }
+        engineJob = serviceScope.launch {
+            delay(delayMs)
+            restart()
+        }
+        return true
     }
 
     private fun handleUnexpectedExit(
@@ -282,7 +353,9 @@ class AiEngineService : Service() {
         if (!didCompatFlagRetry && cliFlagUnsupported && (usedApiKeyFlag || usedNoWebUiFlag)) {
             didCompatFlagRetry = true
             AiEngineRepository.appendLog("[CORE] Binary rejected optional flag (--api-key/--no-webui), retrying in compat mode on 127.0.0.1")
-            startEngine(config.copy(apiKey = ""), useApiKeyFlag = false, useNoWebUiFlag = false)
+            scheduleRestart("compat flags") {
+                startEngine(config.copy(apiKey = ""), useApiKeyFlag = false, useNoWebUiFlag = false)
+            }
             return
         }
 
@@ -298,15 +371,26 @@ class AiEngineService : Service() {
                 "[CORE] Vulkan pipeline unsupported on Adreno (code=$exitCode). Persisted adreno_vulkan_fallback=true and falling back to CPU (-ngl 0 --device none)"
             )
             SaggaForegroundService.log("[CORE] Persisted adreno_vulkan_fallback=true -> CPU mode")
-            startEngine(
-                requestedConfig = config.copy(gpuLayers = 0),
-                useApiKeyFlag = usedApiKeyFlag,
-                useNoWebUiFlag = usedNoWebUiFlag
-            )
+            scheduleRestart("Vulkan -> CPU fallback") {
+                startEngine(
+                    requestedConfig = config.copy(gpuLayers = 0),
+                    useApiKeyFlag = usedApiKeyFlag,
+                    useNoWebUiFlag = usedNoWebUiFlag
+                )
+            }
             return
         }
 
-        // Case C: Primary model still failed -> failover to resident fallback model in sagga_models/fallback/
+        // Case C: HTTP listener failed to bind/serve (server_run: exiting due to HTTP server error).
+        // Same model, same port: retry with backoff; preflight reclaims the port first.
+        if (httpServerFailed) {
+            scheduleRestart("HTTP server error on ${config.strictHost}:${config.port}") {
+                startEngine(config, useApiKeyFlag = usedApiKeyFlag, useNoWebUiFlag = usedNoWebUiFlag)
+            }
+            return
+        }
+
+        // Case D: Primary model still failed -> failover to resident fallback model in sagga_models/fallback/
         if (exitCode != 0 && tryFailoverToResidentFallback(config, "Primary exited with code=$exitCode")) {
             return
         }
@@ -425,7 +509,11 @@ class AiEngineService : Service() {
 
         val handle = serverHandle
         serverHandle = null
+        launchGeneration++ // intentional stop: its onExit must not be treated as a crash
         processRunner.terminate(handle)
+        if (handle != null) {
+            runCatching { handle.process.waitFor(PROCESS_EXIT_WAIT_MS, TimeUnit.MILLISECONDS) }
+        }
 
         if (updateStateToStopped) {
             val mem = SystemTelemetry.readMemory(this)
@@ -585,6 +673,84 @@ class AiEngineService : Service() {
         line.contains("invalid argument", ignoreCase = true) &&
             (line.contains("--api-key", ignoreCase = true) || line.contains("--no-webui", ignoreCase = true))
 
+    private fun isHttpServerErrorLine(line: String): Boolean =
+        line.contains("HTTP server error", ignoreCase = true) ||
+            line.contains("couldn't bind HTTP server socket", ignoreCase = true)
+
+    /** Returns null when the GGUF is usable, otherwise a human-readable reason. */
+    private fun modelPreflightError(config: LlamaServerConfig): String? {
+        if (config.modelPath.isBlank()) return "No GGUF model selected."
+        val modelsRoot = runCatching {
+            File(filesDir, ModelsManager.MODELS_DIR_NAME).canonicalFile
+        }.getOrNull() ?: return "Cannot resolve ${ModelsManager.MODELS_DIR_NAME}/ directory."
+        val model = runCatching { File(config.modelPath).canonicalFile }.getOrNull()
+            ?: return "Invalid GGUF path: ${config.modelPath}"
+        if (!model.path.startsWith(modelsRoot.path + File.separator)) {
+            return "GGUF must live inside ${ModelsManager.MODELS_DIR_NAME}/: ${config.modelPath}"
+        }
+        if (!model.isFile) return "GGUF not found: ${model.path}"
+        val size = model.length()
+        if (size < MIN_GGUF_BYTES) {
+            return "GGUF too small (${size} bytes), download/import likely incomplete: ${model.name}"
+        }
+        if (!FallbackModelManager.hasValidGgufMagic(model)) {
+            return "File is not a valid GGUF (bad magic header): ${model.name}"
+        }
+        return null
+    }
+
+    /** Validates loopback host + free port before llama-server tries to open its HTTP listener. */
+    private fun bindPreflightError(config: LlamaServerConfig): String? {
+        if (config.host != LlamaServerConfig.DEFAULT_HOST) {
+            return "Refusing non-loopback bind host '${config.host}'; only ${LlamaServerConfig.DEFAULT_HOST} is allowed."
+        }
+        if (config.port !in 1024..65535) return "Invalid llama-server port ${config.port}."
+        if (isLoopbackPortFree(config.port)) return null
+
+        val killed = killOrphanLlamaServers()
+        if (killed > 0) {
+            AiEngineRepository.appendLog("[CORE] Reclaimed port ${config.port}: killed $killed orphaned libllama_server.so process(es)")
+        }
+        val deadline = System.currentTimeMillis() + PORT_RELEASE_WAIT_MS
+        while (System.currentTimeMillis() < deadline) {
+            Thread.sleep(250L)
+            if (isLoopbackPortFree(config.port)) return null
+        }
+        return "Port ${LlamaServerConfig.DEFAULT_HOST}:${config.port} is busy (another process holds it)."
+    }
+
+    private fun isLoopbackPortFree(port: Int): Boolean = runCatching {
+        ServerSocket().use { socket ->
+            // Mirror cpp-httplib (SO_REUSEADDR) so TIME_WAIT sockets don't count as "busy".
+            socket.reuseAddress = true
+            socket.bind(InetSocketAddress(InetAddress.getByName(LlamaServerConfig.DEFAULT_HOST), port))
+        }
+        true
+    }.getOrDefault(false)
+
+    /**
+     * Kills libllama_server.so processes owned by this app's UID that survived a previous
+     * service instance (START_STICKY restart / process death) and still hold the port.
+     */
+    private fun killOrphanLlamaServers(): Int {
+        val myUid = android.os.Process.myUid()
+        val myPid = android.os.Process.myPid()
+        var killed = 0
+        File("/proc").listFiles()?.forEach { dir ->
+            val pid = dir.name.toIntOrNull() ?: return@forEach
+            if (pid == myPid) return@forEach
+            val cmdline = runCatching { File(dir, "cmdline").readText() }.getOrNull() ?: return@forEach
+            if (!cmdline.contains(LlamaServerBridge.LLAMA_SERVER_LIB_NAME)) return@forEach
+            val ownerUid = runCatching { Os.stat(dir.path).st_uid }.getOrNull() ?: return@forEach
+            if (ownerUid != myUid) return@forEach
+            runCatching {
+                android.os.Process.sendSignal(pid, OsConstants.SIGKILL)
+                killed++
+            }
+        }
+        return killed
+    }
+
     companion object {
         private const val CHANNEL_ID = "saggaos_ai_engine"
         private const val NOTIFICATION_ID = 1080
@@ -592,6 +758,10 @@ class AiEngineService : Service() {
         private const val WIFI_LOCK_TAG = "SaggaOS::AiEngineWifiLock"
         private const val TELEMETRY_INTERVAL_MS = 2_000L
         private const val PRIMARY_BOOT_TIMEOUT_MS = 45_000L
+        private const val MAX_RESTART_ATTEMPTS = 4
+        private const val PROCESS_EXIT_WAIT_MS = 3_000L
+        private const val PORT_RELEASE_WAIT_MS = 3_000L
+        private const val MIN_GGUF_BYTES = 1L * 1024L * 1024L
 
         private val TOKENS_PER_SEC_REGEX =
             Regex("""(\d+(?:\.\d+)?)\s*(?:tokens per second|tok/s|t/s)""", RegexOption.IGNORE_CASE)
