@@ -1,7 +1,7 @@
 /*
  * SaggaOS beta 2.0 — Core Agents: InvestigadorDocsEngine
- * Ported from local-docs-mcp + tobi/qmd (Android native SQLite FTS5 + WAL + BM25 + RRF)
- * Zero embedding models in RAM. Pure Kotlin ~5ms FTS5 shortcut before optional Slot 2 swap.
+ * Android native SQLite FTS5 + WAL + BM25 + RRF with automatic parameterized LIKE/token
+ * degradation when Android SQLite lacks the `fts5` module (`no such module: fts5`).
  * License: LGPL-2.1 (see LICENSE in repository root)
  */
 package com.saggaos.core.agents
@@ -9,6 +9,7 @@ package com.saggaos.core.agents
 import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteException
 import android.database.sqlite.SQLiteOpenHelper
 import com.saggaos.core.models_manager.ModeloGuardEngine
 import com.saggaos.core.system.ExternalModelLoader
@@ -17,6 +18,7 @@ import com.saggaos.core.system.SaggaForegroundService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.Locale
 import kotlin.math.abs
 
 data class RetrievedDocHit(
@@ -35,14 +37,11 @@ data class ResearchResult(
     val hits: List<RetrievedDocHit>,
     val totalTokens: Int,
     val usedLlmSynthesis: Boolean,
+    val usedLikeFallback: Boolean,
     val summary: String,
     val elapsedMs: Long
 )
 
-/**
- * Local document search engine backed by Android's native SQLite FTS5 (WAL mode, triggers,
- * weighted BM25, 50% top-score cutoff, adjacent chunk merge, token budget, and RRF).
- */
 class InvestigadorDocsEngine(
     context: Context,
     private val modelLoader: ExternalModelLoader,
@@ -50,9 +49,14 @@ class InvestigadorDocsEngine(
 ) {
     private val dbHelper = DocsFtsDbHelper(context.applicationContext)
 
+    @Volatile
+    var fts5Available: Boolean = true
+        private set
+
     suspend fun indexMarkdownDocument(docPath: String, markdown: String): Int = withContext(Dispatchers.IO) {
         val chunks = InvestigadorMarkdownChunker.chunk(docPath, markdown)
         val db = dbHelper.writableDatabase
+        fts5Available = dbHelper.isFts5Ready(db)
         db.beginTransaction()
         try {
             db.delete(TABLE_DOCS, "doc_path = ?", arrayOf(docPath))
@@ -67,7 +71,9 @@ class InvestigadorDocsEngine(
                 db.insertOrThrow(TABLE_DOCS, null, values)
             }
             db.setTransactionSuccessful()
-            SaggaForegroundService.log("[INVESTIGADOR] Indexed $docPath (${chunks.size} chunks)")
+            SaggaForegroundService.log(
+                "[INVESTIGADOR] Indexed $docPath (${chunks.size} chunks, fts5=$fts5Available)"
+            )
             chunks.size
         } finally {
             db.endTransaction()
@@ -86,17 +92,8 @@ class InvestigadorDocsEngine(
         count
     }
 
-    /**
-     * Escapes Alpine paths (/etc/apk/repositories) and CLI flags (-la, --no-cache)
-     * as FTS5 phrase literals so FTS5 syntax never misinterprets '-' as NOT or '/' as invalid.
-     */
     fun buildFts5Query(rawQuery: String): String {
-        val tokens = rawQuery.trim()
-            .split(Regex("""\s+"""))
-            .map { it.trim().trim(',', ';', '(', ')', '[', ']') }
-            .filter { it.length >= 2 }
-            .distinct()
-
+        val tokens = tokenizeQuery(rawQuery)
         if (tokens.isEmpty()) return ""
 
         return tokens.joinToString(" OR ") { token ->
@@ -114,23 +111,63 @@ class InvestigadorDocsEngine(
         }
     }
 
+    fun tokenizeQuery(rawQuery: String): List<String> =
+        rawQuery.trim()
+            .split(Regex("""\s+"""))
+            .map { it.trim().trim(',', ';', '(', ')', '[', ']') }
+            .filter { it.length >= 2 }
+            .distinct()
+
     /**
-     * Runs FTS5 + weighted BM25 (5.0 doc_path, 10.0 heading, 1.0 content),
-     * filters >= 50% of top score, merges adjacent chunks from the same document,
-     * and applies Reciprocal Rank Fusion (k = 60) across BM25 and exact-heading rankings.
+     * Runs FTS5 + BM25 if available, or seamlessly degrades to parameterized LIKE + token scoring
+     * when Android SQLite throws `no such module: fts5`.
      */
     suspend fun searchFts5(
         rawQuery: String,
         limit: Int = 16,
         tokenBudget: Int = DEFAULT_TOKEN_BUDGET
     ): List<RetrievedDocHit> = withContext(Dispatchers.IO) {
-        val ftsQuery = buildFts5Query(rawQuery)
-        if (ftsQuery.isEmpty()) return@withContext emptyList()
+        val tokens = tokenizeQuery(rawQuery)
+        if (tokens.isEmpty()) return@withContext emptyList()
 
         val db = dbHelper.readableDatabase
-        val bm25Hits = mutableListOf<RetrievedDocHit>()
+        fts5Available = dbHelper.isFts5Ready(db)
 
-        // Note: SQLite bm25() returns negative values where more negative = better match.
+        val initialHits = if (fts5Available) {
+            val ftsQuery = buildFts5Query(rawQuery)
+            val ftsHits = queryFts5Internal(db, ftsQuery, limit)
+            if (ftsHits != null) {
+                ftsHits
+            } else {
+                // FTS5 failed at query time -> degrade seamlessly to parameterized LIKE
+                fts5Available = false
+                queryLikeFallbackInternal(db, tokens, limit)
+            }
+        } else {
+            queryLikeFallbackInternal(db, tokens, limit)
+        }
+
+        if (initialHits.isEmpty()) return@withContext emptyList()
+
+        val bestScore = initialHits.maxOf { it.score }
+        val filtered = initialHits.filter { it.score >= bestScore * 0.50 }
+
+        val headingRanked = filtered.sortedByDescending { hit ->
+            val qLower = rawQuery.lowercase(Locale.US)
+            val hMatch = if (hit.heading.lowercase(Locale.US).contains(qLower)) 2.0 else 0.0
+            hit.score + hMatch
+        }
+        val fused = reciprocalRankFusion(listOf(filtered, headingRanked), k = RRF_K)
+        val merged = mergeAdjacentChunks(fused)
+        applyTokenBudget(merged, tokenBudget)
+    }
+
+    private fun queryFts5Internal(
+        db: SQLiteDatabase,
+        ftsQuery: String,
+        limit: Int
+    ): List<RetrievedDocHit>? {
+        val hits = mutableListOf<RetrievedDocHit>()
         val sql = """
             SELECT d.id, d.doc_path, d.chunk_index, d.heading, d.content, d.est_tokens,
                    bm25(docs_fts, 5.0, 10.0, 1.0) AS rank_score
@@ -141,48 +178,114 @@ class InvestigadorDocsEngine(
             LIMIT ?
         """.trimIndent()
 
-        runCatching {
+        return try {
             db.rawQuery(sql, arrayOf(ftsQuery, limit.toString())).use { cursor ->
                 while (cursor.moveToNext()) {
                     val rawBm25 = cursor.getDouble(6)
-                    val positiveScore = abs(rawBm25).coerceAtLeast(0.0001)
-                    bm25Hits.add(
+                    hits.add(
                         RetrievedDocHit(
                             rowId = cursor.getLong(0),
                             docPath = cursor.getString(1),
                             chunkIndex = cursor.getInt(2),
                             heading = cursor.getString(3),
                             content = cursor.getString(4),
-                            score = positiveScore,
+                            score = abs(rawBm25).coerceAtLeast(0.0001),
                             estimatedTokens = cursor.getInt(5)
                         )
                     )
                 }
             }
-        }.onFailure { err ->
-            SaggaForegroundService.log("[INVESTIGADOR:ERR] FTS5 query failed: ${err.message}")
+            hits
+        } catch (e: SQLiteException) {
+            SaggaForegroundService.log(
+                "[INVESTIGADOR] FTS5 unavailable (${e.message}), degrading to parameterized LIKE search"
+            )
+            null
         }
-
-        if (bm25Hits.isEmpty()) return@withContext emptyList()
-
-        // Filter >= 50% of top BM25 score
-        val bestScore = bm25Hits.maxOf { it.score }
-        val filtered = bm25Hits.filter { it.score >= bestScore * 0.50 }
-
-        // Secondary rank list favoring heading matches, fused via Reciprocal Rank Fusion (k = 60)
-        val headingRanked = filtered.sortedByDescending { hit ->
-            val qLower = rawQuery.lowercase()
-            val hMatch = if (hit.heading.lowercase().contains(qLower)) 2.0 else 0.0
-            hit.score + hMatch
-        }
-        val fused = reciprocalRankFusion(listOf(filtered, headingRanked), k = RRF_K)
-        val merged = mergeAdjacentChunks(fused)
-        applyTokenBudget(merged, tokenBudget)
     }
 
     /**
-     * Pure Kotlin Reciprocal Rank Fusion (k = 60).
+     * Safe parameterized LIKE fallback when `fts5` is unavailable in the device's SQLite build.
      */
+    private fun queryLikeFallbackInternal(
+        db: SQLiteDatabase,
+        tokens: List<String>,
+        limit: Int
+    ): List<RetrievedDocHit> {
+        val cappedTokens = tokens.take(8)
+        if (cappedTokens.isEmpty()) return emptyList()
+
+        val whereClauses = mutableListOf<String>()
+        val args = mutableListOf<String>()
+        for (tok in cappedTokens) {
+            val escaped = tok.lowercase(Locale.US)
+                .replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_")
+            val pattern = "%$escaped%"
+            whereClauses.add("(LOWER(doc_path) LIKE ? ESCAPE '\\' OR LOWER(heading) LIKE ? ESCAPE '\\' OR LOWER(content) LIKE ? ESCAPE '\\')")
+            args.add(pattern)
+            args.add(pattern)
+            args.add(pattern)
+        }
+        args.add((limit * 3).toString())
+
+        val sql = """
+            SELECT id, doc_path, chunk_index, heading, content, est_tokens
+            FROM $TABLE_DOCS
+            WHERE ${whereClauses.joinToString(" OR ")}
+            LIMIT ?
+        """.trimIndent()
+
+        val scored = mutableListOf<RetrievedDocHit>()
+        runCatching {
+            db.rawQuery(sql, args.toTypedArray()).use { c ->
+                while (c.moveToNext()) {
+                    val docPath = c.getString(1)
+                    val heading = c.getString(3)
+                    val content = c.getString(4)
+                    val score = scoreLikeHit(docPath, heading, content, cappedTokens)
+                    if (score > 0.0) {
+                        scored.add(
+                            RetrievedDocHit(
+                                rowId = c.getLong(0),
+                                docPath = docPath,
+                                chunkIndex = c.getInt(2),
+                                heading = heading,
+                                content = content,
+                                score = score,
+                                estimatedTokens = c.getInt(5)
+                            )
+                        )
+                    }
+                }
+            }
+        }.onFailure { err ->
+            SaggaForegroundService.log("[INVESTIGADOR:ERR] LIKE fallback query failed: ${err.message}")
+        }
+
+        return scored.sortedByDescending { it.score }.take(limit)
+    }
+
+    fun scoreLikeHit(
+        docPath: String,
+        heading: String,
+        content: String,
+        tokens: List<String>
+    ): Double {
+        val pLow = docPath.lowercase(Locale.US)
+        val hLow = heading.lowercase(Locale.US)
+        val cLow = content.lowercase(Locale.US)
+        var score = 0.0
+        for (tok in tokens) {
+            val t = tok.lowercase(Locale.US)
+            if (hLow.contains(t)) score += 10.0
+            if (pLow.contains(t)) score += 5.0
+            if (cLow.contains(t)) score += 1.5
+        }
+        return score
+    }
+
     fun reciprocalRankFusion(
         rankedLists: List<List<RetrievedDocHit>>,
         k: Int = RRF_K
@@ -203,9 +306,6 @@ class InvestigadorDocsEngine(
             .mapNotNull { (id, rrfScore) -> hitById[id]?.copy(score = rrfScore) }
     }
 
-    /**
-     * Merges consecutive chunk indices belonging to the same docPath into contiguous excerpts.
-     */
     fun mergeAdjacentChunks(hits: List<RetrievedDocHit>): List<RetrievedDocHit> {
         if (hits.size <= 1) return hits
         val grouped = hits.groupBy { it.docPath }
@@ -249,11 +349,6 @@ class InvestigadorDocsEngine(
         return selected
     }
 
-    /**
-     * Executes FTS5 shortcut (~5ms) first; only requests Slot 2 synthesis (Qwen 3 1.7B)
-     * when retrieved volume exceeds [tokenBudget] or multi-document synthesis is required.
-     * Uses an ephemeral prompt buffer that never pollutes Axis's persistent memory.
-     */
     suspend fun research(
         query: String,
         requireMultiDocSynthesis: Boolean = false,
@@ -263,15 +358,18 @@ class InvestigadorDocsEngine(
         val startMs = System.currentTimeMillis()
         val ftsQuery = buildFts5Query(query)
         val rawHits = searchFts5(query, limit = 16, tokenBudget = tokenBudget * 2)
+        val usedLike = !fts5Available
 
         if (rawHits.isEmpty()) {
+            val modeLabel = if (usedLike) "SQLite LIKE fallback" else "SQLite FTS5"
             return ResearchResult(
                 query = query,
                 ftsQuery = ftsQuery,
                 hits = emptyList(),
                 totalTokens = 0,
                 usedLlmSynthesis = false,
-                summary = "No se encontraron fragmentos indexados en SQLite FTS5 para: $query",
+                usedLikeFallback = usedLike,
+                summary = "No se encontraron fragmentos indexados en $modeLabel para: $query",
                 elapsedMs = System.currentTimeMillis() - startMs
             )
         }
@@ -281,14 +379,14 @@ class InvestigadorDocsEngine(
         val needsLlmSwap = totalVolumeTokens > tokenBudget || (requireMultiDocSynthesis && distinctDocs > 1)
         val budgetedHits = applyTokenBudget(rawHits, tokenBudget)
 
-        val ftsExcerptText = budgetedHits.joinToString("\n\n---\n\n") { hit ->
+        val excerptText = budgetedHits.joinToString("\n\n---\n\n") { hit ->
             "[${hit.docPath} :: ${hit.heading}]\n${hit.content}"
         }
 
         if (!needsLlmSwap) {
             val elapsed = System.currentTimeMillis() - startMs
             SaggaForegroundService.log(
-                "[INVESTIGADOR] FTS5 shortcut (${elapsed}ms, ${budgetedHits.size} hits, ${budgetedHits.sumOf { it.estimatedTokens }} tok, 0 swap)"
+                "[INVESTIGADOR] ${if (usedLike) "LIKE" else "FTS5"} shortcut (${elapsed}ms, ${budgetedHits.size} hits, ${budgetedHits.sumOf { it.estimatedTokens }} tok, 0 swap)"
             )
             return ResearchResult(
                 query = query,
@@ -296,12 +394,12 @@ class InvestigadorDocsEngine(
                 hits = budgetedHits,
                 totalTokens = budgetedHits.sumOf { it.estimatedTokens },
                 usedLlmSynthesis = false,
-                summary = ftsExcerptText,
+                usedLikeFallback = usedLike,
+                summary = excerptText,
                 elapsedMs = elapsed
             )
         }
 
-        // Ephemeral Slot 2 synthesis guarded by ModeloGuardEngine
         val allocation = guardEngine.evaluateAllocation(
             agentId = AgentId.INVESTIGADOR,
             linuxEngineHealthy = linuxHealthy
@@ -315,29 +413,32 @@ class InvestigadorDocsEngine(
                 hits = budgetedHits,
                 totalTokens = budgetedHits.sumOf { it.estimatedTokens },
                 usedLlmSynthesis = false,
-                summary = ftsExcerptText,
+                usedLikeFallback = usedLike,
+                summary = excerptText,
                 elapsedMs = System.currentTimeMillis() - startMs
             )
         }
 
-        val ephemeralPrompt = "Consulta: $query\n\nFragmentos FTS5:\n$ftsExcerptText"
+        val ephemeralPrompt = "Consulta: $query\n\nFragmentos locales:\n$excerptText"
         val synth = guardEngine.executeProtectedSwap {
             modelLoader.complete(
                 slot = targetSlot,
                 systemPrompt = InvestigadorProfile.profile.systemPrompt,
                 userPrompt = ephemeralPrompt,
                 temperature = InvestigadorProfile.profile.temperature,
-                maxTokens = InvestigadorProfile.profile.maxTokens
+                maxTokens = InvestigadorProfile.profile.maxTokens,
+                enableThinking = false
             ).getOrThrow()
         }
 
-        val finalSummary = synth.getOrNull()?.takeIf { it.isNotBlank() } ?: ftsExcerptText
+        val finalSummary = synth.getOrNull()?.takeIf { it.isNotBlank() } ?: excerptText
         return ResearchResult(
             query = query,
             ftsQuery = ftsQuery,
             hits = budgetedHits,
             totalTokens = budgetedHits.sumOf { it.estimatedTokens },
             usedLlmSynthesis = synth.isSuccess,
+            usedLikeFallback = usedLike,
             summary = finalSummary,
             elapsedMs = System.currentTimeMillis() - startMs
         )
@@ -345,6 +446,9 @@ class InvestigadorDocsEngine(
 
     private class DocsFtsDbHelper(context: Context) :
         SQLiteOpenHelper(context, DB_NAME, null, DB_VERSION) {
+
+        @Volatile
+        private var fts5Ready: Boolean? = null
 
         override fun onConfigure(db: SQLiteDatabase) {
             super.onConfigure(db)
@@ -366,50 +470,76 @@ class InvestigadorDocsEngine(
             )
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_docs_path ON $TABLE_DOCS(doc_path)")
 
-            db.execSQL(
-                """
-                CREATE VIRTUAL TABLE IF NOT EXISTS docs_fts USING fts5(
-                    doc_path,
-                    heading,
-                    content,
-                    content='$TABLE_DOCS',
-                    content_rowid='id',
-                    tokenize='unicode61'
-                )
-                """.trimIndent()
-            )
-
-            db.execSQL(
-                """
-                CREATE TRIGGER IF NOT EXISTS docs_ai AFTER INSERT ON $TABLE_DOCS BEGIN
-                    INSERT INTO docs_fts(rowid, doc_path, heading, content)
-                    VALUES (new.id, new.doc_path, new.heading, new.content);
-                END
-                """.trimIndent()
-            )
-
-            db.execSQL(
-                """
-                CREATE TRIGGER IF NOT EXISTS docs_ad AFTER DELETE ON $TABLE_DOCS BEGIN
-                    INSERT INTO docs_fts(docs_fts, rowid, doc_path, heading, content)
-                    VALUES ('delete', old.id, old.doc_path, old.heading, old.content);
-                END
-                """.trimIndent()
-            )
+            fts5Ready = tryInitFts5Objects(db)
         }
 
         override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-            db.execSQL("DROP TRIGGER IF EXISTS docs_ai")
-            db.execSQL("DROP TRIGGER IF EXISTS docs_ad")
-            db.execSQL("DROP TABLE IF EXISTS docs_fts")
+            runCatching { db.execSQL("DROP TRIGGER IF EXISTS docs_ai") }
+            runCatching { db.execSQL("DROP TRIGGER IF EXISTS docs_ad") }
+            runCatching { db.execSQL("DROP TABLE IF EXISTS docs_fts") }
             db.execSQL("DROP TABLE IF EXISTS $TABLE_DOCS")
             onCreate(db)
+        }
+
+        fun isFts5Ready(db: SQLiteDatabase): Boolean {
+            fts5Ready?.let { return it }
+            val exists = runCatching {
+                db.rawQuery(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='docs_fts'",
+                    null
+                ).use { c -> c.moveToFirst() }
+            }.getOrDefault(false)
+            val ready = if (exists) true else tryInitFts5Objects(db)
+            fts5Ready = ready
+            return ready
+        }
+
+        private fun tryInitFts5Objects(db: SQLiteDatabase): Boolean {
+            return try {
+                db.execSQL(
+                    """
+                    CREATE VIRTUAL TABLE IF NOT EXISTS docs_fts USING fts5(
+                        doc_path,
+                        heading,
+                        content,
+                        content='$TABLE_DOCS',
+                        content_rowid='id',
+                        tokenize='unicode61'
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS docs_ai AFTER INSERT ON $TABLE_DOCS BEGIN
+                        INSERT INTO docs_fts(rowid, doc_path, heading, content)
+                        VALUES (new.id, new.doc_path, new.heading, new.content);
+                    END
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS docs_ad AFTER DELETE ON $TABLE_DOCS BEGIN
+                        INSERT INTO docs_fts(docs_fts, rowid, doc_path, heading, content)
+                        VALUES ('delete', old.id, old.doc_path, old.heading, old.content);
+                    END
+                    """.trimIndent()
+                )
+                true
+            } catch (e: SQLiteException) {
+                runCatching { db.execSQL("DROP TRIGGER IF EXISTS docs_ai") }
+                runCatching { db.execSQL("DROP TRIGGER IF EXISTS docs_ad") }
+                runCatching { db.execSQL("DROP TABLE IF EXISTS docs_fts") }
+                SaggaForegroundService.log(
+                    "[INVESTIGADOR] SQLite FTS5 module missing (${e.message}); using LIKE/token fallback"
+                )
+                false
+            }
         }
     }
 
     companion object {
         private const val DB_NAME = "sagga_docs_fts5.db"
-        private const val DB_VERSION = 1
+        private const val DB_VERSION = 2
         private const val TABLE_DOCS = "docs_chunks"
         const val DEFAULT_TOKEN_BUDGET = 1400
         const val RRF_K = 60

@@ -1,6 +1,7 @@
 /*
  * SaggaOS beta 2.0 — Core System: ExternalModelLoader
- * Architecture based on ljcamargo/kotlinllamacpp (2-slot mmap loader + GGUF validation + FD detach)
+ * 2-slot mmap loader + GGUF validation + FD detach + persistent Adreno Vulkan fallback
+ * + real HTTP stream cancellation (cancelRun) + Bearer auth + chat_template_kwargs (enableThinking).
  * License: LGPL-2.1 (see LICENSE in repository root)
  */
 package com.saggaos.core.system
@@ -14,6 +15,8 @@ import com.saggaos.app.ai.LlamaServerConfig
 import com.saggaos.app.core.NativeProcessRunner
 import com.saggaos.app.service.AiEngineRepository
 import com.saggaos.app.service.EngineStatus
+import com.saggaos.core.settings.SaggaSettingsRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -37,6 +40,7 @@ import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.ConcurrentHashMap
 
 enum class LoaderSlot(val index: Int, val defaultPort: Int) {
     SLOT_1_FIXED(0, 8081),
@@ -44,8 +48,13 @@ enum class LoaderSlot(val index: Int, val defaultPort: Int) {
 }
 
 sealed interface LLMEvent {
-    data class Token(val text: String) : LLMEvent
-    data class Completed(val fullText: String) : LLMEvent
+    data class Token(val text: String, val isReasoning: Boolean = false) : LLMEvent
+    data class Completed(
+        val fullText: String,
+        val reasoningText: String = "",
+        val tokensPerSecond: Float = 0f,
+        val latencyMs: Long = 0L
+    ) : LLMEvent
     data class Error(val message: String, val cause: Throwable? = null) : LLMEvent
 }
 
@@ -58,15 +67,17 @@ data class LoadedSlotInfo(
     val nCtx: Int,
     val nBatch: Int,
     val useMmap: Boolean,
-    val port: Int
+    val port: Int,
+    val apiKey: String = ""
 )
 
-/**
- * Lightweight Kotlin-native 2-slot runtime controller inspired by ljcamargo/kotlinllamacpp.
- * Enforces llamaContextLimit = 2 (Slot 1 fixed + Slot 2 dynamic), validates GGUF magic bytes
- * (0x47, 0x47, 0x55, 0x46), supports SAF content:// via openFileDescriptor("r")?.detachFd()
- * with use_mmap = true and n_batch = 512, and cleanly releases slots prior to swap.
- */
+data class CompletionMetrics(
+    val fullText: String,
+    val reasoningText: String = "",
+    val tokensPerSecond: Float = 0f,
+    val latencyMs: Long = 0L
+)
+
 class LlamaAndroid(
     private val context: Context,
     private val contentResolver: ContentResolver = context.contentResolver
@@ -74,6 +85,7 @@ class LlamaAndroid(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val processRunner = NativeProcessRunner(scope)
     private val slotMutex = Mutex()
+    private val settingsRepo = SaggaSettingsRepository.getInstance(context)
 
     @Volatile
     private var contextLimit: Int = 2
@@ -89,14 +101,9 @@ class LlamaAndroid(
     }
 
     fun getContextLimit(): Int = contextLimit
-
     fun getLastLoadError(): String? = lastLoadError
-
     fun getSlotInfo(slot: LoaderSlot): LoadedSlotInfo? = slotInfos[slot]
 
-    /**
-     * Validates the 4-byte GGUF magic header ('G', 'G', 'U', 'F' = 0x47 0x47 0x55 0x46).
-     */
     fun validateGgufMagic(file: File): Boolean {
         if (!file.isFile || file.length() < 4L) {
             lastLoadError = "Model file missing or too small: ${file.absolutePath}"
@@ -107,9 +114,7 @@ class LlamaAndroid(
                 val header = ByteArray(4)
                 val read = fis.read(header)
                 val valid = read == 4 && header.contentEquals(GGUF_MAGIC)
-                if (!valid) {
-                    lastLoadError = "Invalid GGUF magic header in ${file.name}"
-                }
+                if (!valid) lastLoadError = "Invalid GGUF magic header in ${file.name}"
                 valid
             }
         }.getOrElse { err ->
@@ -124,9 +129,7 @@ class LlamaAndroid(
                 val header = ByteArray(4)
                 val read = input.read(header)
                 val valid = read == 4 && header.contentEquals(GGUF_MAGIC)
-                if (!valid) {
-                    lastLoadError = "Invalid GGUF magic header for URI $uri"
-                }
+                if (!valid) lastLoadError = "Invalid GGUF magic header for URI $uri"
                 valid
             } ?: run {
                 lastLoadError = "Unable to open InputStream for $uri"
@@ -139,21 +142,26 @@ class LlamaAndroid(
     }
 
     suspend fun releaseSlot(slot: LoaderSlot) = slotMutex.withLock {
+        val existing = slotInfos[slot]
+        if (existing != null) {
+            LlamaServerBridge.requestUnload(
+                LlamaServerConfig(
+                    modelPath = existing.filePath.orEmpty(),
+                    port = existing.port,
+                    apiKey = existing.apiKey
+                )
+            )
+        }
         releaseSlotLocked(slot)
     }
 
     private fun releaseSlotLocked(slot: LoaderSlot) {
-        slotHandles.remove(slot)?.let { handle ->
-            processRunner.terminate(handle)
-        }
+        slotHandles.remove(slot)?.let { handle -> processRunner.terminate(handle) }
         slotInfos.remove(slot)?.detachedFd?.let { fd ->
             runCatching { Os.close(java.io.FileDescriptor().apply { setIntFd(fd) }) }
         }
     }
 
-    /**
-     * Loads a local file path into [slot] after cleanly unloading any previous resident.
-     */
     suspend fun loadFromFile(
         slot: LoaderSlot,
         modelKey: String,
@@ -175,22 +183,16 @@ class LlamaAndroid(
                 return@withContext Result.failure(IllegalArgumentException(lastLoadError ?: "Invalid GGUF file"))
             }
 
-            // If exact same model is already active and healthy in this slot, keep it (0 ms swap)
             val existing = slotInfos[slot]
             if (existing != null && existing.filePath == modelFile.absolutePath) {
-                val cfg = LlamaServerConfig(
-                    modelPath = modelFile.absolutePath,
-                    port = existing.port
-                )
+                val cfg = LlamaServerConfig(modelPath = modelFile.absolutePath, port = existing.port, apiKey = existing.apiKey)
                 if (LlamaServerBridge.checkHealth(cfg)) {
                     return@withContext Result.success(existing)
                 }
             }
 
-            // Release previous model before loading new one
             releaseSlotLocked(slot)
 
-            // If user already booted this model on the primary AiEngineService port 8080, attach cleanly
             val primaryState = AiEngineRepository.state.value
             if (slot == LoaderSlot.SLOT_2_DYNAMIC &&
                 primaryState.status == EngineStatus.ONLINE &&
@@ -205,7 +207,8 @@ class LlamaAndroid(
                     nCtx = primaryState.config.contextSize,
                     nBatch = nBatch,
                     useMmap = useMmap,
-                    port = primaryState.config.port
+                    port = primaryState.config.port,
+                    apiKey = primaryState.config.apiKey
                 )
                 slotInfos[slot] = info
                 lastLoadError = null
@@ -218,12 +221,15 @@ class LlamaAndroid(
                 return@withContext Result.failure(IllegalStateException(err))
             }
 
+            val effectiveGpu = if (settingsRepo.isAdrenoVulkanFallbackEnabledBlocking()) 0 else gpuLayers
+            val token = LlamaServerConfig.generateEphemeralToken()
             val config = LlamaServerConfig(
                 modelPath = modelFile.absolutePath,
-                gpuLayers = gpuLayers,
+                gpuLayers = effectiveGpu,
                 contextSize = nCtx,
                 threads = threads,
-                port = slot.defaultPort
+                port = slot.defaultPort,
+                apiKey = token
             )
 
             val command = LlamaServerBridge.buildCommand(context, config).toMutableList().apply {
@@ -240,12 +246,8 @@ class LlamaAndroid(
                     envVars = env,
                     workingDir = context.filesDir,
                     tag = "SLOT${slot.index + 1}",
-                    onLine = { line ->
-                        SaggaForegroundService.log("[SLOT${slot.index + 1}] $line")
-                    },
-                    onExit = { code ->
-                        if (code != 0) exitFailure = "Slot ${slot.index + 1} exited with code $code"
-                    }
+                    onLine = { line -> SaggaForegroundService.log("[SLOT${slot.index + 1}] $line") },
+                    onExit = { code -> if (code != 0) exitFailure = "Slot ${slot.index + 1} exited with code $code" }
                 )
             }.getOrElse { err ->
                 lastLoadError = "Failed to spawn slot ${slot.index + 1}: ${err.message}"
@@ -254,7 +256,6 @@ class LlamaAndroid(
 
             slotHandles[slot] = handle
 
-            // Wait up to 20s for /health ready
             var ready = false
             for (attempt in 0 until 40) {
                 if (exitFailure != null) break
@@ -281,19 +282,16 @@ class LlamaAndroid(
                 nCtx = nCtx,
                 nBatch = nBatch,
                 useMmap = useMmap,
-                port = slot.defaultPort
+                port = slot.defaultPort,
+                apiKey = token
             )
             slotInfos[slot] = info
             lastLoadError = null
-            SaggaForegroundService.log("[LOADER] Loaded $modelKey into ${slot.name} (mmap=$useMmap, n_batch=$nBatch)")
+            SaggaForegroundService.log("[LOADER] Loaded $modelKey into ${slot.name} (mmap=$useMmap, n_batch=$nBatch, gpu=$effectiveGpu)")
             Result.success(info)
         }
     }
 
-    /**
-     * Opens an external SAF content:// URI via openFileDescriptor("r")?.detachFd(),
-     * validates the GGUF magic header, and loads via /proc/self/fd/<fd> with use_mmap=true.
-     */
     suspend fun loadFromContentUri(
         slot: LoaderSlot,
         modelKey: String,
@@ -338,9 +336,7 @@ class LlamaAndroid(
             sourceDisplay = uri.lastPathSegment ?: modelKey,
             detachedFd = detachedFd
         )
-        slotMutex.withLock {
-            slotInfos[slot] = loaded
-        }
+        slotMutex.withLock { slotInfos[slot] = loaded }
         Result.success(loaded)
     }
 
@@ -351,16 +347,11 @@ class LlamaAndroid(
     }
 
     companion object {
-        val GGUF_MAGIC: ByteArray = byteArrayOf(0x47, 0x47, 0x55, 0x46) // "GGUF"
+        val GGUF_MAGIC: ByteArray = byteArrayOf(0x47, 0x47, 0x55, 0x46)
         const val DEFAULT_N_BATCH = 512
     }
 }
 
-/**
- * High-level 2-slot external model loader facade for saggaOS beta 2.0.
- * Manages Slot 1 (fixed Qwen 2.5 0.5B) and Slot 2 (dynamic Gemma 3 4B / Qwen 3 1.7B),
- * streaming LLMEvent tokens and propagating errors cleanly so coroutines never hang.
- */
 class ExternalModelLoader(private val context: Context) {
 
     val llamaAndroid = LlamaAndroid(context, context.contentResolver).apply {
@@ -372,6 +363,8 @@ class ExternalModelLoader(private val context: Context) {
 
     private val _slot2State = MutableStateFlow<LoadedSlotInfo?>(null)
     val slot2State: StateFlow<LoadedSlotInfo?> = _slot2State.asStateFlow()
+
+    private val activeConnections = ConcurrentHashMap<String, HttpURLConnection>()
 
     fun getLastLoadError(): String? = llamaAndroid.getLastLoadError()
 
@@ -393,9 +386,7 @@ class ExternalModelLoader(private val context: Context) {
             gpuLayers = gpuLayers,
             useMmap = true
         )
-        if (res.isSuccess) {
-            updateSlotFlow(slot, res.getOrNull())
-        }
+        if (res.isSuccess) updateSlotFlow(slot, res.getOrNull())
         return res
     }
 
@@ -416,9 +407,7 @@ class ExternalModelLoader(private val context: Context) {
             threads = threads,
             gpuLayers = gpuLayers
         )
-        if (res.isSuccess) {
-            updateSlotFlow(slot, res.getOrNull())
-        }
+        if (res.isSuccess) updateSlotFlow(slot, res.getOrNull())
         return res
     }
 
@@ -427,40 +416,54 @@ class ExternalModelLoader(private val context: Context) {
         updateSlotFlow(slot, null)
     }
 
+    suspend fun unloadAllSlots() {
+        releaseSlot(LoaderSlot.SLOT_1_FIXED)
+        releaseSlot(LoaderSlot.SLOT_2_DYNAMIC)
+    }
+
     /**
-     * Resolves an active inference port for [slot], falling back to the primary
-     * AiEngineService port (8080) if already online so single-model setups work seamlessly.
+     * Immediately aborts the active HTTP stream associated with [runId] (Open WebUI cancelRun).
      */
-    fun resolveActivePort(slot: LoaderSlot): Int? {
-        llamaAndroid.getSlotInfo(slot)?.let { return it.port }
+    fun cancelActiveRequest(runId: String) {
+        activeConnections.remove(runId)?.let { conn ->
+            runCatching { conn.disconnect() }
+        }
+    }
+
+    private data class EndpointTarget(val port: Int, val apiKey: String)
+
+    private fun resolveTarget(slot: LoaderSlot): EndpointTarget? {
+        llamaAndroid.getSlotInfo(slot)?.let { return EndpointTarget(it.port, it.apiKey) }
         val primary = AiEngineRepository.state.value
         if (primary.status == EngineStatus.ONLINE) {
-            return primary.config.port
+            return EndpointTarget(primary.config.port, primary.config.apiKey)
         }
         return null
     }
 
-    fun isSlotReady(slot: LoaderSlot): Boolean = resolveActivePort(slot) != null
+    fun resolveActivePort(slot: LoaderSlot): Int? = resolveTarget(slot)?.port
 
-    /**
-     * Streams a chat completion from [slot], emitting [LLMEvent.Token], [LLMEvent.Completed],
-     * or [LLMEvent.Error] (with getLastLoadError() details) so callers never hang.
-     */
+    fun isSlotReady(slot: LoaderSlot): Boolean = resolveTarget(slot) != null
+
     fun generate(
         slot: LoaderSlot,
         systemPrompt: String,
         userPrompt: String,
         temperature: Float = 0.4f,
-        maxTokens: Int = 512
+        topP: Float = 0.9f,
+        maxTokens: Int = 512,
+        enableThinking: Boolean = false,
+        runId: String? = null
     ): Flow<LLMEvent> = flow {
-        val port = resolveActivePort(slot)
-        if (port == null) {
+        val target = resolveTarget(slot)
+        if (target == null) {
             val detail = getLastLoadError() ?: "No GGUF model loaded in ${slot.name}"
             emit(LLMEvent.Error(detail))
             return@flow
         }
 
-        val endpoint = "http://127.0.0.1:$port/v1/chat/completions"
+        val startMs = System.currentTimeMillis()
+        val endpoint = "http://127.0.0.1:${target.port}/v1/chat/completions"
         val messages = JSONArray().apply {
             if (systemPrompt.isNotBlank()) {
                 put(JSONObject().apply {
@@ -479,10 +482,16 @@ class ExternalModelLoader(private val context: Context) {
             put("messages", messages)
             put("stream", true)
             put("temperature", temperature.toDouble())
+            put("top_p", topP.toDouble())
             put("max_tokens", maxTokens)
+            put("chat_template_kwargs", JSONObject().apply {
+                put("enable_thinking", enableThinking)
+            })
         }.toString()
 
-        val buffer = StringBuilder()
+        val contentBuf = StringBuilder()
+        val reasoningBuf = StringBuilder()
+        var tokenCount = 0
         var conn: HttpURLConnection? = null
 
         try {
@@ -493,6 +502,12 @@ class ExternalModelLoader(private val context: Context) {
                 readTimeout = 90_000
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 setRequestProperty("Accept", "text/event-stream")
+                if (target.apiKey.isNotBlank()) {
+                    setRequestProperty("Authorization", "Bearer ${target.apiKey}")
+                }
+            }
+            if (runId != null) {
+                activeConnections[runId] = conn
             }
 
             OutputStreamWriter(conn.outputStream, StandardCharsets.UTF_8).use { writer ->
@@ -514,52 +529,116 @@ class ExternalModelLoader(private val context: Context) {
                     if (trimmed.startsWith("data:")) {
                         val payload = trimmed.removePrefix("data:").trim()
                         if (payload == "[DONE]") break
-                        val token = extractToken(payload)
-                        if (token.isNotEmpty()) {
-                            buffer.append(token)
-                            emit(LLMEvent.Token(token))
+                        val parsed = extractDelta(payload)
+                        if (parsed.reasoning.isNotEmpty()) {
+                            tokenCount++
+                            reasoningBuf.append(parsed.reasoning)
+                            emit(LLMEvent.Token(parsed.reasoning, isReasoning = true))
+                        }
+                        if (parsed.content.isNotEmpty()) {
+                            tokenCount++
+                            contentBuf.append(parsed.content)
+                            emit(LLMEvent.Token(parsed.content, isReasoning = false))
                         }
                     }
                     line = reader.readLine()
                 }
             }
 
-            emit(LLMEvent.Completed(buffer.toString()))
+            val latency = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+            val tps = if (tokenCount > 0) (tokenCount * 1000f) / latency.toFloat() else 0f
+            if (tps > 0f) {
+                AiEngineRepository.updateState { it.copy(tokensPerSecond = tps) }
+            }
+            emit(
+                LLMEvent.Completed(
+                    fullText = contentBuf.toString(),
+                    reasoningText = reasoningBuf.toString(),
+                    tokensPerSecond = tps,
+                    latencyMs = latency
+                )
+            )
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             val detail = getLastLoadError()?.let { "$it | ${e.message}" } ?: (e.message ?: e.javaClass.simpleName)
             emit(LLMEvent.Error(detail, e))
         } finally {
+            if (runId != null) activeConnections.remove(runId)
             conn?.disconnect()
         }
     }.flowOn(Dispatchers.IO)
 
-    /**
-     * Convenience one-shot completion that collects [generate] and returns Result<String>.
-     */
     suspend fun complete(
         slot: LoaderSlot,
         systemPrompt: String,
         userPrompt: String,
         temperature: Float = 0.4f,
+        topP: Float = 0.9f,
         maxTokens: Int = 512,
+        enableThinking: Boolean = false,
+        runId: String? = null,
         onToken: (suspend (String) -> Unit)? = null
     ): Result<String> {
-        var finalText = ""
+        return completeWithMetrics(
+            slot = slot,
+            systemPrompt = systemPrompt,
+            userPrompt = userPrompt,
+            temperature = temperature,
+            topP = topP,
+            maxTokens = maxTokens,
+            enableThinking = enableThinking,
+            runId = runId,
+            onDelta = { text, isReasoning ->
+                if (!isReasoning) onToken?.invoke(text)
+            }
+        ).map { it.fullText }
+    }
+
+    suspend fun completeWithMetrics(
+        slot: LoaderSlot,
+        systemPrompt: String,
+        userPrompt: String,
+        temperature: Float = 0.4f,
+        topP: Float = 0.9f,
+        maxTokens: Int = 512,
+        enableThinking: Boolean = false,
+        runId: String? = null,
+        onDelta: (suspend (text: String, isReasoning: Boolean) -> Unit)? = null
+    ): Result<CompletionMetrics> {
+        var finalMetrics: CompletionMetrics? = null
         var error: LLMEvent.Error? = null
 
-        generate(slot, systemPrompt, userPrompt, temperature, maxTokens).collect { event ->
+        generate(
+            slot = slot,
+            systemPrompt = systemPrompt,
+            userPrompt = userPrompt,
+            temperature = temperature,
+            topP = topP,
+            maxTokens = maxTokens,
+            enableThinking = enableThinking,
+            runId = runId
+        ).collect { event ->
             when (event) {
-                is LLMEvent.Token -> onToken?.invoke(event.text)
-                is LLMEvent.Completed -> finalText = event.fullText
+                is LLMEvent.Token -> onDelta?.invoke(event.text, event.isReasoning)
+                is LLMEvent.Completed -> {
+                    finalMetrics = CompletionMetrics(
+                        fullText = event.fullText,
+                        reasoningText = event.reasoningText,
+                        tokensPerSecond = event.tokensPerSecond,
+                        latencyMs = event.latencyMs
+                    )
+                }
                 is LLMEvent.Error -> error = event
             }
         }
 
         val err = error
-        return if (err != null && finalText.isEmpty()) {
+        val metrics = finalMetrics
+        return if (err != null && (metrics == null || (metrics.fullText.isEmpty() && metrics.reasoningText.isEmpty()))) {
             Result.failure(err.cause ?: IllegalStateException(err.message))
         } else {
-            Result.success(finalText)
+            Result.success(metrics ?: CompletionMetrics(""))
         }
     }
 
@@ -570,18 +649,30 @@ class ExternalModelLoader(private val context: Context) {
         }
     }
 
-    private fun extractToken(jsonLine: String): String {
+    private data class ParsedDelta(val content: String, val reasoning: String)
+
+    private fun extractDelta(jsonLine: String): ParsedDelta {
         return runCatching {
             val root = JSONObject(jsonLine)
-            val choices = root.optJSONArray("choices") ?: return ""
-            if (choices.length() == 0) return ""
+            val choices = root.optJSONArray("choices") ?: return ParsedDelta("", "")
+            if (choices.length() == 0) return ParsedDelta("", "")
             val choice = choices.getJSONObject(0)
             val delta = choice.optJSONObject("delta")
-            if (delta != null && !delta.isNull("content")) {
-                delta.optString("content", "")
+            if (delta != null) {
+                val content = if (!delta.isNull("content")) delta.optString("content", "") else ""
+                val reasoning = when {
+                    !delta.isNull("reasoning_content") -> delta.optString("reasoning_content", "")
+                    !delta.isNull("reasoning") -> delta.optString("reasoning", "")
+                    else -> ""
+                }
+                ParsedDelta(content, reasoning)
             } else {
-                choice.optJSONObject("message")?.optString("content", "").orEmpty()
+                val msg = choice.optJSONObject("message")
+                ParsedDelta(
+                    content = msg?.optString("content", "").orEmpty(),
+                    reasoning = msg?.optString("reasoning_content", "").orEmpty()
+                )
             }
-        }.getOrDefault("")
+        }.getOrDefault(ParsedDelta("", ""))
     }
 }

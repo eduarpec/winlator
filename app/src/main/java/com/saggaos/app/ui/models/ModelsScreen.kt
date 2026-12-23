@@ -205,61 +205,85 @@ fun ModelsScreen(modelsManager: ModelsManager) {
 
                     val isRunning = engineState.isActive
                     val canStart = activeModel != null && importProgress == null
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(
-                                when {
-                                    isRunning -> SaggaColors.CrimsonError.copy(alpha = 0.16f)
-                                    canStart -> SaggaColors.AccentTeal.copy(alpha = 0.16f)
-                                    else -> SaggaColors.SurfaceElevated
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (isRunning) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(SaggaColors.AccentAmber.copy(alpha = 0.14f))
+                                    .border(0.75.dp, SaggaColors.AccentAmber.copy(alpha = 0.7f), RoundedCornerShape(8.dp))
+                                    .clickable { AiEngineService.unload(context) }
+                                    .padding(horizontal = 10.dp, vertical = 5.dp)
+                            ) {
+                                Text(
+                                    text = "Unload",
+                                    color = SaggaColors.AccentAmber,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(
+                                    when {
+                                        isRunning -> SaggaColors.CrimsonError.copy(alpha = 0.16f)
+                                        canStart -> SaggaColors.AccentTeal.copy(alpha = 0.16f)
+                                        else -> SaggaColors.SurfaceElevated
+                                    }
+                                )
+                                .border(
+                                    0.75.dp,
+                                    when {
+                                        isRunning -> SaggaColors.CrimsonError
+                                        canStart -> SaggaColors.AccentTeal
+                                        else -> SaggaColors.Border
+                                    },
+                                    RoundedCornerShape(8.dp)
+                                )
+                                .clickable(enabled = isRunning || canStart) {
+                                    if (isRunning) {
+                                        AiEngineService.stop(context)
+                                    } else if (activeModel != null) {
+                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                            ContextCompat.checkSelfPermission(
+                                                context,
+                                                Manifest.permission.POST_NOTIFICATIONS
+                                            ) != PackageManager.PERMISSION_GRANTED
+                                        ) {
+                                            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                        }
+                                        val snappedCtx = ((contextSize / 512f).roundToInt() * 512).coerceAtLeast(512)
+                                        AiEngineService.start(
+                                            context,
+                                            LlamaServerConfig(
+                                                modelPath = activeModel.absolutePath,
+                                                gpuLayers = gpuLayers.roundToInt(),
+                                                contextSize = snappedCtx,
+                                                threads = threads.roundToInt().coerceIn(1, maxCores)
+                                            )
+                                        )
+                                    }
                                 }
-                            )
-                            .border(
-                                0.75.dp,
-                                when {
+                                .padding(horizontal = 12.dp, vertical = 5.dp)
+                        ) {
+                            Text(
+                                text = if (isRunning) "Stop" else "Start",
+                                color = when {
                                     isRunning -> SaggaColors.CrimsonError
                                     canStart -> SaggaColors.AccentTeal
-                                    else -> SaggaColors.Border
+                                    else -> SaggaColors.TextMuted
                                 },
-                                RoundedCornerShape(8.dp)
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                softWrap = false
                             )
-                            .clickable(enabled = isRunning || canStart) {
-                                if (isRunning) {
-                                    AiEngineService.stop(context)
-                                } else if (activeModel != null) {
-                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                                        ContextCompat.checkSelfPermission(
-                                            context,
-                                            Manifest.permission.POST_NOTIFICATIONS
-                                        ) != PackageManager.PERMISSION_GRANTED
-                                    ) {
-                                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                                    }
-                                    val snappedCtx = ((contextSize / 512f).roundToInt() * 512).coerceAtLeast(512)
-                                    AiEngineService.start(
-                                        context,
-                                        LlamaServerConfig(
-                                            modelPath = activeModel.absolutePath,
-                                            gpuLayers = gpuLayers.roundToInt(),
-                                            contextSize = snappedCtx,
-                                            threads = threads.roundToInt().coerceIn(1, maxCores)
-                                        )
-                                    )
-                                }
-                            }
-                            .padding(horizontal = 12.dp, vertical = 5.dp)
-                    ) {
-                        Text(
-                            text = if (isRunning) "Stop" else "Start",
-                            color = when {
-                                isRunning -> SaggaColors.CrimsonError
-                                canStart -> SaggaColors.AccentTeal
-                                else -> SaggaColors.TextMuted
-                            },
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 11.sp
-                        )
+                        }
                     }
                 }
 

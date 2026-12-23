@@ -1,6 +1,6 @@
 /*
- * SaggaOS — Private Local Models Manager & Hugging Face Direct Downloader
- * Exportable Module for Open Axis / Axis
+ * SaggaOS beta 2.0 — Private Local Models Manager & Hugging Face Direct Downloader
+ * Supports ModelFamily.FALLBACK (sagga_models/fallback/) with SHA-256 verification & zero APK bloat.
  * License: LGPL-2.1 (see LICENSE in repository root)
  */
 package com.saggaos.app.core.models_manager
@@ -10,6 +10,7 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import com.saggaos.app.core.PosixFileUtils
 import com.saggaos.app.service.AiEngineRepository
+import com.saggaos.core.settings.FallbackModelConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -37,17 +38,19 @@ import java.util.concurrent.ConcurrentHashMap
 enum class ModelFamily(val dirName: String, val displayName: String) {
     LLAMA("llama", "Llama"),
     QWEN_1_5("qwen_1_5", "Qwen 1.5"),
-    QWEN_3_5("qwen_3_5", "Qwen 3.5"),
+    QWEN_3_5("qwen_3_5", "Qwen 3"),
     QWEN("qwen", "Qwen"),
+    FALLBACK("fallback", "Fallback"),
     OTHER("other", "Custom");
 
     companion object {
         fun detectFromFileName(name: String): ModelFamily {
             val lower = name.lowercase(Locale.US)
             return when {
-                lower.contains("qwen3.5") || lower.contains("qwen-3.5") || lower.contains("qwen_3_5") -> QWEN_3_5
+                lower.contains("qwen3") || lower.contains("qwen-3") || lower.contains("qwen_3") -> QWEN_3_5
                 lower.contains("qwen1.5") || lower.contains("qwen-1.5") || lower.contains("qwen_1_5") -> QWEN_1_5
                 lower.contains("qwen") -> QWEN
+                lower.contains("llama-3.2-1b") || lower.contains("llama_3_2_1b") -> FALLBACK
                 lower.contains("llama") -> LLAMA
                 else -> OTHER
             }
@@ -93,9 +96,6 @@ data class ModelImportProgress(
         get() = if (totalBytes > 0L) (copiedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
 }
 
-/**
- * Editable Hugging Face catalog entry for direct download into <filesDir>/sagga_models/<family>/.
- */
 data class HfCatalogEntry(
     val key: String,
     val title: String,
@@ -131,10 +131,6 @@ data class ModelDownloadState(
     val totalMb: Long get() = if (totalBytes > 0L) totalBytes / (1024L * 1024L) else -1L
 }
 
-/**
- * Manages local .gguf / .bin models inside <app_files>/sagga_models/<family>/
- * with direct Hugging Face HTTP download (redirect-safe, atomic .part rename) and SAF import.
- */
 class ModelsManager(private val context: Context) {
 
     private val managerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -176,15 +172,12 @@ class ModelsManager(private val context: Context) {
         saveIndex(merged, resolvedActiveId)
     }
 
-    /**
-     * Starts a background Hugging Face download into <filesDir>/sagga_models/<family>/<file>.
-     * Follows 301/302/303/307/308 redirects, writes to .part, and atomically renames on finish.
-     */
     fun startDownload(
         entryKey: String,
         rawUrl: String,
         family: ModelFamily,
-        fallbackFileName: String
+        fallbackFileName: String,
+        expectedSha256: String = ""
     ) {
         val trimmedUrl = rawUrl.trim()
         if (trimmedUrl.isBlank() || (!trimmedUrl.startsWith("https://") && !trimmedUrl.startsWith("http://"))) {
@@ -202,7 +195,6 @@ class ModelsManager(private val context: Context) {
             return
         }
 
-        // Cancel any previous job for this entry
         activeDownloadJobs[entryKey]?.cancel()
 
         val resolvedName = extractFileNameFromUrl(trimmedUrl, fallbackFileName)
@@ -278,6 +270,18 @@ class ModelsManager(private val context: Context) {
                     }
                 }
 
+                // Verify GGUF magic header & optional SHA-256 checksum before atomic promote
+                if (safeFileName.endsWith(".gguf", true) && !FallbackModelManager.hasValidGgufMagic(partFile)) {
+                    throw IOException("El archivo descargado no tiene cabecera GGUF válida.")
+                }
+                val cleanExpectedSha = expectedSha256.trim().lowercase(Locale.US)
+                if (cleanExpectedSha.isNotEmpty()) {
+                    val actualSha = FallbackModelManager.computeSha256(partFile)
+                    if (actualSha != cleanExpectedSha) {
+                        throw IOException("SHA-256 mismatch (esperado ${cleanExpectedSha.take(12)}…, obtenido ${actualSha.take(12)}…)")
+                    }
+                }
+
                 if (destFile.exists()) destFile.delete()
                 if (!partFile.renameTo(destFile)) {
                     throw IOException("Atomic rename failed for ${destFile.absolutePath}")
@@ -296,12 +300,14 @@ class ModelsManager(private val context: Context) {
 
                 val updated = _models.value.filterNot { it.id == model.id } + model
                 _models.value = updated.sortedByDescending { it.importedAtMs }
-                _activeModelId.value = model.id
-                saveIndex(_models.value, model.id)
+                if (family != ModelFamily.FALLBACK || _activeModelId.value == null) {
+                    _activeModelId.value = model.id
+                }
+                saveIndex(_models.value, _activeModelId.value)
 
                 _downloads.update { it - entryKey }
                 AiEngineRepository.appendLog(
-                    "[MODELS] Downloaded & indexed ${model.fileName} (${model.formattedSize}) in ${family.dirName}/"
+                    "[MODELS] Downloaded & verified ${model.fileName} (${model.formattedSize}) in ${family.dirName}/"
                 )
             } catch (_: CancellationException) {
                 if (partFile.exists()) partFile.delete()
@@ -354,16 +360,14 @@ class ModelsManager(private val context: Context) {
                 requestMethod = "GET"
                 connectTimeout = 15_000
                 readTimeout = 60_000
-                setRequestProperty("User-Agent", "SaggaOS-Android/1.0 (ARM64)")
+                setRequestProperty("User-Agent", "SaggaOS-Android/2.0 (ARM64)")
                 setRequestProperty("Accept", "*/*")
             }
             val code = conn.responseCode
             if (code in listOf(301, 302, 303, 307, 308)) {
                 val location = conn.getHeaderField("Location")
                 conn.disconnect()
-                if (location.isNullOrBlank()) {
-                    throw IOException("Redirect ($code) missing Location header")
-                }
+                if (location.isNullOrBlank()) throw IOException("Redirect ($code) missing Location header")
                 currentUrl = URL(URL(currentUrl), location).toString()
                 continue
             }
@@ -375,11 +379,7 @@ class ModelsManager(private val context: Context) {
     private fun extractFileNameFromUrl(url: String, fallback: String): String {
         val cleanPath = url.substringBefore('?').substringBefore('#')
         val candidate = cleanPath.substringAfterLast('/')
-        return if (candidate.endsWith(".gguf", true) || candidate.endsWith(".bin", true)) {
-            candidate
-        } else {
-            fallback
-        }
+        return if (candidate.endsWith(".gguf", true) || candidate.endsWith(".bin", true)) candidate else fallback
     }
 
     suspend fun importModelFromUri(
@@ -492,7 +492,6 @@ class ModelsManager(private val context: Context) {
             }
         }
 
-        // Migrate any legacy filesDir/models/ files into sagga_models/<family>/
         val legacyDir = File(context.filesDir, "models")
         if (legacyDir.isDirectory) {
             legacyDir.listFiles()?.forEach { file ->
@@ -608,6 +607,15 @@ class ModelsManager(private val context: Context) {
 
         val DEFAULT_HF_CATALOG: List<HfCatalogEntry> = listOf(
             HfCatalogEntry(
+                key = "fallback_llama_1b",
+                title = "Llama 3.2 1B Fallback (Resident)",
+                family = ModelFamily.FALLBACK,
+                recommendedQuant = "Q4_K_M",
+                estimatedSize = "~0.81 GB",
+                defaultUrl = FallbackModelConfig.DEFAULT_DOWNLOAD_URL,
+                defaultFileName = FallbackModelConfig.DEFAULT_FILE_NAME
+            ),
+            HfCatalogEntry(
                 key = "qwen_1_5",
                 title = "Qwen 1.5 1.8B Chat",
                 family = ModelFamily.QWEN_1_5,
@@ -617,13 +625,13 @@ class ModelsManager(private val context: Context) {
                 defaultFileName = "qwen1_5-1_8b-chat-q4_k_m.gguf"
             ),
             HfCatalogEntry(
-                key = "qwen_3_5",
-                title = "Qwen 3.5 (Editable HF URL)",
+                key = "qwen_3_4b",
+                title = "Qwen3 4B Instruct",
                 family = ModelFamily.QWEN_3_5,
                 recommendedQuant = "Q4_K_M",
-                estimatedSize = "~2.5 GB",
-                defaultUrl = "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf",
-                defaultFileName = "qwen3_5-q4_k_m.gguf"
+                estimatedSize = "~2.50 GB",
+                defaultUrl = "https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf",
+                defaultFileName = "Qwen3-4B-Q4_K_M.gguf"
             ),
             HfCatalogEntry(
                 key = "llama",

@@ -1,6 +1,6 @@
 /*
  * SaggaOS beta 2.0 — Core System: AlpineProotLauncher
- * Pattern based on zproot/zproot-android (libzproot.so / libproot.so in nativeLibraryDir)
+ * Captures stdout & stderr separately for structured ShellExecutionRecord while keeping combined output.
  * License: LGPL-2.1 (see LICENSE in repository root)
  */
 package com.saggaos.core.system
@@ -21,17 +21,13 @@ data class AlpineExecResult(
     val exitCode: Int,
     val output: String,
     val durationMs: Long,
-    val timedOut: Boolean
+    val timedOut: Boolean,
+    val stdout: String = output,
+    val stderr: String = ""
 ) {
     val isSuccess: Boolean get() = exitCode == 0 && !timedOut
 }
 
-/**
- * Rootless Alpine ARM64 launcher resolving libzproot.so + libzproot-loader.so
- * (with fallback to libproot.so + libproot-loader.so) from nativeLibraryDir,
- * setting PROOT_TMP_DIR inside cacheDir/proot_tmp, validating canExecute() and
- * rootfs/bin/sh before spawning BusyBox ash commands with a configurable timeout.
- */
 class AlpineProotLauncher(private val context: Context) {
 
     private val nativeLibDir: File get() = File(context.applicationInfo.nativeLibraryDir)
@@ -52,9 +48,6 @@ class AlpineProotLauncher(private val context: Context) {
         return if (loader.isFile) loader else null
     }
 
-    /**
-     * Quick health check used by ModeloGuardEngine and UI telemetry.
-     */
     fun isHealthy(): Boolean {
         val binary = resolveProotBinary() ?: return false
         if (!binary.canExecute()) return false
@@ -70,7 +63,7 @@ class AlpineProotLauncher(private val context: Context) {
 
         if (!binary.canExecute()) {
             return@withContext Result.failure(
-                SecurityException("Proot binary is not executable (check extractNativeLibs/useLegacyPackaging): ${binary.absolutePath}")
+                SecurityException("Proot binary is not executable: ${binary.absolutePath}")
             )
         }
 
@@ -88,10 +81,6 @@ class AlpineProotLauncher(private val context: Context) {
         Result.success(Unit)
     }
 
-    /**
-     * Executes a non-interactive BusyBox ash command (/bin/sh -c) inside Alpine ARM64.
-     * Merges stdout and stderr via redirectErrorStream(true) and enforces [timeoutMs].
-     */
     suspend fun exec(
         command: String,
         workDir: String = "/root",
@@ -105,7 +94,9 @@ class AlpineProotLauncher(private val context: Context) {
                 exitCode = 2,
                 output = "Empty shell command.",
                 durationMs = 0L,
-                timedOut = false
+                timedOut = false,
+                stdout = "",
+                stderr = "Empty shell command."
             )
         }
 
@@ -118,7 +109,9 @@ class AlpineProotLauncher(private val context: Context) {
                 exitCode = -1,
                 output = err,
                 durationMs = System.currentTimeMillis() - startMs,
-                timedOut = false
+                timedOut = false,
+                stdout = "",
+                stderr = err
             )
         }
 
@@ -153,7 +146,7 @@ class AlpineProotLauncher(private val context: Context) {
         runCatching {
             val pb = ProcessBuilder(argv)
                 .directory(rootFs.rootDir)
-                .redirectErrorStream(true)
+                .redirectErrorStream(false)
 
             val env = pb.environment()
             env["LD_LIBRARY_PATH"] = "${nativeLibDir.absolutePath}:${compatLibDir.absolutePath}"
@@ -164,40 +157,64 @@ class AlpineProotLauncher(private val context: Context) {
             }
 
             val process = pb.start()
-            val outputBuilder = StringBuilder()
+            val stdoutBuilder = StringBuilder()
+            val stderrBuilder = StringBuilder()
 
-            val readerThread = Thread({
+            val stdoutThread = Thread({
                 runCatching {
                     BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
                         var line = reader.readLine()
                         while (line != null) {
-                            if (outputBuilder.length < MAX_OUTPUT_CHARS) {
-                                outputBuilder.appendLine(line)
-                            }
+                            if (stdoutBuilder.length < MAX_OUTPUT_CHARS) stdoutBuilder.appendLine(line)
                             line = reader.readLine()
                         }
                     }
                 }
-            }, "AlpineProotReader").apply { start() }
+            }, "AlpineStdoutReader").apply { start() }
+
+            val stderrThread = Thread({
+                runCatching {
+                    BufferedReader(InputStreamReader(process.errorStream)).use { reader ->
+                        var line = reader.readLine()
+                        while (line != null) {
+                            if (stderrBuilder.length < MAX_OUTPUT_CHARS) stderrBuilder.appendLine(line)
+                            line = reader.readLine()
+                        }
+                    }
+                }
+            }, "AlpineStderrReader").apply { start() }
 
             val finished = process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
             if (!finished) {
                 process.destroyForcibly()
             }
-            readerThread.join(1_500L)
+            stdoutThread.join(1_500L)
+            stderrThread.join(1_500L)
 
             val elapsed = System.currentTimeMillis() - startMs
             val exitCode = if (finished) process.exitValue() else 124
             if (!finished) {
-                outputBuilder.appendLine("[TIMEOUT after ${timeoutMs}ms]")
+                stderrBuilder.appendLine("[TIMEOUT after ${timeoutMs}ms]")
+            }
+
+            val stdoutStr = stdoutBuilder.toString().trimEnd()
+            val stderrStr = stderrBuilder.toString().trimEnd()
+            val combined = buildString {
+                if (stdoutStr.isNotEmpty()) append(stdoutStr)
+                if (stderrStr.isNotEmpty()) {
+                    if (isNotEmpty()) append("\n")
+                    append(stderrStr)
+                }
             }
 
             AlpineExecResult(
                 command = trimmed,
                 exitCode = exitCode,
-                output = outputBuilder.toString().trimEnd(),
+                output = combined,
                 durationMs = elapsed,
-                timedOut = !finished
+                timedOut = !finished,
+                stdout = stdoutStr,
+                stderr = stderrStr
             )
         }.getOrElse { err ->
             val msg = "${err.javaClass.simpleName}: ${err.message}"
@@ -207,7 +224,9 @@ class AlpineProotLauncher(private val context: Context) {
                 exitCode = -1,
                 output = msg,
                 durationMs = System.currentTimeMillis() - startMs,
-                timedOut = false
+                timedOut = false,
+                stdout = "",
+                stderr = msg
             )
         }
     }

@@ -71,7 +71,7 @@ fun ShellScreen(ptySession: PtySession) {
 
     val badgeColor = when (shellState) {
         ShellState.RUNNING_PTY -> SaggaColors.PhosphorGreen
-        ShellState.RUNNING_PIPE, ShellState.EXTRACTING_ROOTFS -> SaggaColors.PhosphorAmber
+        ShellState.RUNNING_PIPE, ShellState.EXTRACTING_ROOTFS, ShellState.RECONNECTING -> SaggaColors.PhosphorAmber
         ShellState.ERROR -> SaggaColors.CrimsonError
         ShellState.IDLE -> SaggaColors.TextMuted
     }

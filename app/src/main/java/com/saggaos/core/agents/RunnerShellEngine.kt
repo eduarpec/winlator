@@ -1,11 +1,11 @@
 /*
  * SaggaOS beta 2.0 — Core Agents: RunnerShellEngine
- * Executes commands via AlpineProotLauncher.exec() with 0 ms deterministic OK shortcut
- * and Slot 1 (Qwen 2.5 0.5B) diagnosis strictly on exitCode != 0 or timeout.
+ * Executes commands via AlpineProotLauncher.exec() and builds structured ShellExecutionRecord.
  * License: LGPL-2.1 (see LICENSE in repository root)
  */
 package com.saggaos.core.agents
 
+import com.saggaos.core.runs.ShellExecutionRecord
 import com.saggaos.core.system.AlpineExecResult
 import com.saggaos.core.system.AlpineProotLauncher
 import com.saggaos.core.system.ExternalModelLoader
@@ -16,7 +16,8 @@ data class RunnerReport(
     val execResult: AlpineExecResult,
     val sanitizedOutput: String,
     val statusLine: String,
-    val usedLlmDiagnosis: Boolean
+    val usedLlmDiagnosis: Boolean,
+    val shellRecord: ShellExecutionRecord
 )
 
 class RunnerShellEngine(
@@ -31,12 +32,23 @@ class RunnerShellEngine(
         timeoutMs: Long = AlpineProotLauncher.DEFAULT_TIMEOUT_MS
     ): RunnerReport {
         val result = alpineLauncher.exec(command = command, workDir = workDir, timeoutMs = timeoutMs)
+        val cleanStdout = RunnerObservationProcessor.sanitizeAndTruncate(result.stdout, maxLines = 60)
+        val cleanStderr = RunnerObservationProcessor.sanitizeAndTruncate(result.stderr, maxLines = 60)
         val cleanOutput = RunnerObservationProcessor.sanitizeAndTruncate(result.output, maxLines = 60)
+
+        val record = ShellExecutionRecord(
+            command = result.command,
+            stdout = cleanStdout,
+            stderr = cleanStderr,
+            exitCode = result.exitCode,
+            durationMs = result.durationMs,
+            timedOut = result.timedOut
+        )
 
         history.addLast("$ $command\n$cleanOutput")
         while (history.size > 12) history.removeFirst()
 
-        // 0 ms deterministic shortcut when command succeeds cleanly (zero LLM invocation)
+        // 0 ms deterministic shortcut when command succeeds cleanly
         if (result.exitCode == 0 && !result.timedOut) {
             val okLine = "ESTADO: OK | TIME: ${result.durationMs}ms | EXIT: 0"
             SaggaForegroundService.log("[RUNNER] $okLine")
@@ -44,11 +56,11 @@ class RunnerShellEngine(
                 execResult = result,
                 sanitizedOutput = cleanOutput,
                 statusLine = okLine,
-                usedLlmDiagnosis = false
+                usedLlmDiagnosis = false,
+                shellRecord = record
             )
         }
 
-        // Non-zero exit or timeout: invoke Slot 1 (Qwen 2.5 0.5B) if ready, else deterministic parser
         val elidedHistory = RunnerObservationProcessor.elideOldObservations(history.toList(), keepLast = 2)
         val diagnosisPrompt = buildString {
             appendLine("COMMAND: ${result.command}")
@@ -65,7 +77,8 @@ class RunnerShellEngine(
                 systemPrompt = RunnerProfile.profile.systemPrompt,
                 userPrompt = diagnosisPrompt,
                 temperature = RunnerProfile.profile.temperature,
-                maxTokens = RunnerProfile.profile.maxTokens
+                maxTokens = RunnerProfile.profile.maxTokens,
+                enableThinking = false
             ).getOrNull()?.trim()
 
             if (!llmDiag.isNullOrBlank() && llmDiag.startsWith("ESTADO: ERROR")) {
@@ -75,7 +88,8 @@ class RunnerShellEngine(
                     execResult = result,
                     sanitizedOutput = cleanOutput,
                     statusLine = singleLine,
-                    usedLlmDiagnosis = true
+                    usedLlmDiagnosis = true,
+                    shellRecord = record
                 )
             }
         }
@@ -86,7 +100,8 @@ class RunnerShellEngine(
             execResult = result,
             sanitizedOutput = cleanOutput,
             statusLine = fallbackLine,
-            usedLlmDiagnosis = false
+            usedLlmDiagnosis = false,
+            shellRecord = record
         )
     }
 

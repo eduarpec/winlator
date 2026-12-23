@@ -1,8 +1,7 @@
 /*
  * SaggaOS beta 2.0 — Core Agents: SaggaAgentRegistry
- * Single unified facade connecting ExternalModelLoader, AlpineProotLauncher,
- * ModeloGuardEngine, OrquestaRouter, InvestigadorDocsEngine, RunnerShellEngine,
- * SaggaTaskManager, and AxisDirectorEngine.
+ * Single unified facade supporting streaming deltas, runId cancellation, structured /sh records,
+ * ModelParams personalization, and explicit tool-call approval gates.
  * License: LGPL-2.1 (see LICENSE in repository root)
  */
 package com.saggaos.core.agents
@@ -13,20 +12,14 @@ import com.saggaos.app.core.axis_persona.AxisPersonaLayer
 import com.saggaos.core.models_manager.LocalCircuitBreaker
 import com.saggaos.core.models_manager.ModeloGuardEngine
 import com.saggaos.core.models_manager.ThermalRamMonitor
+import com.saggaos.core.runs.ShellExecutionRecord
+import com.saggaos.core.settings.ModelParams
 import com.saggaos.core.system.AlpineProotLauncher
 import com.saggaos.core.system.ExternalModelLoader
 import com.saggaos.core.system.SaggaForegroundService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-/**
- * Unified swarm facade for saggaOS beta 2.0.
- * Exposes [dispatchUserOrder] for the Agent/Axis tab so every user message passes through:
- *   @orquesta (Slot 1 / <1ms fallback)
- *     -> optional @runner (Alpine BusyBox ash, 0ms OK shortcut)
- *     -> optional @investigador (SQLite FTS5 + BM25 + RRF ~5ms shortcut)
- *     -> @axis / @code (Slot 2 fused director, sole voice to UI)
- */
 class SaggaAgentRegistry(private val appContext: Context) {
 
     val modelLoader: ExternalModelLoader = ExternalModelLoader(appContext)
@@ -56,19 +49,25 @@ class SaggaAgentRegistry(private val appContext: Context) {
         personaLayer = personaLayer
     )
 
-    /**
-     * Primary entry point mandated by saggaOS beta 2.0 spec.
-     * Always returns a consolidated response spoken exclusively by @axis.
-     */
     suspend fun dispatchUserOrder(userMessage: String): String =
         dispatchUserOrderDetailed(userMessage).finalText
 
     /**
-     * Detailed entry point returning [SwarmResponse] including route badge and trace.
+     * Evaluates the routing decision via @orquesta without running the specialist yet
+     * (used by SaggaOrchestrator to enforce ShellApprovalMode before running `/sh`).
      */
+    suspend fun previewRoute(userMessage: String): RoutingDecision =
+        orquestaRouter.route(userMessage.trim())
+
     suspend fun dispatchUserOrderDetailed(
         userMessage: String,
-        hiddenContext: Map<String, String> = emptyMap()
+        precomputedRouting: RoutingDecision? = null,
+        hiddenContext: Map<String, String> = emptyMap(),
+        modelParams: ModelParams = ModelParams(),
+        maxContextTurns: Int = 4,
+        runId: String? = null,
+        onShellExecuted: (suspend (ShellExecutionRecord) -> Unit)? = null,
+        onStreamDelta: (suspend (contentDelta: String, reasoningDelta: String) -> Unit)? = null
     ): SwarmResponse = withContext(Dispatchers.IO) {
         val trimmed = userMessage.trim()
         if (trimmed.isEmpty()) {
@@ -79,13 +78,15 @@ class SaggaAgentRegistry(private val appContext: Context) {
         }
 
         val linuxHealthy = alpineLauncher.isHealthy()
-        val routing = orquestaRouter.route(trimmed)
+        val routing = precomputedRouting ?: orquestaRouter.route(trimmed)
 
-        // Pre-execute specialist agent when @orquesta routes directly to @runner or @investigador
+        var capturedShellRecord: ShellExecutionRecord? = null
         val precomputedObservation: String? = when (routing.targetAgent) {
             AgentId.RUNNER -> {
                 val cmd = routing.extractedCommand ?: trimmed
                 val report = runnerEngine.run(cmd)
+                capturedShellRecord = report.shellRecord
+                onShellExecuted?.invoke(report.shellRecord)
                 buildString {
                     appendLine(report.statusLine)
                     if (report.sanitizedOutput.isNotBlank()) {
@@ -104,8 +105,9 @@ class SaggaAgentRegistry(private val appContext: Context) {
                         trimmed.contains("resume", true),
                     linuxHealthy = linuxHealthy
                 )
+                val engineTag = if (research.usedLikeFallback) "LIKE" else "FTS5"
                 buildString {
-                    appendLine("[FTS5 ${research.elapsedMs}ms | hits=${research.hits.size} | tokens=${research.totalTokens} | swap=${research.usedLlmSynthesis}]")
+                    appendLine("[$engineTag ${research.elapsedMs}ms | hits=${research.hits.size} | tokens=${research.totalTokens} | swap=${research.usedLlmSynthesis}]")
                     append(research.summary)
                 }.trim()
             }
@@ -121,14 +123,19 @@ class SaggaAgentRegistry(private val appContext: Context) {
                 "intent" to routing.intent.name
             ),
             precomputedObservation = precomputedObservation,
+            shellRecord = capturedShellRecord,
+            modelParams = modelParams,
+            maxContextTurns = maxContextTurns,
+            runId = runId,
             linuxHealthy = linuxHealthy,
-            maxTurns = AxisDirectorEngine.DEFAULT_MAX_TURNS
+            maxTurns = AxisDirectorEngine.DEFAULT_MAX_TURNS,
+            onStreamDelta = onStreamDelta
         ) { toolCall, ctxVars ->
             executeDelegatedTool(toolCall, ctxVars, linuxHealthy)
         }
 
         SaggaForegroundService.log(
-            "[SWARM] Completed in ${response.turnsExecuted} turn(s) via ${response.routeSummary}"
+            "[SWARM] Completed in ${response.turnsExecuted} turn(s) via ${response.routeSummary} (${response.latencyMs}ms)"
         )
         response
     }

@@ -1,5 +1,6 @@
 /*
- * SaggaOS — Alpine ARM64 Interactive PTY Session Manager
+ * SaggaOS beta 2.0 — Alpine ARM64 Interactive PTY Session Manager
+ * Includes exponential backoff reconnection (1s -> 30s) on unexpected stream disconnects.
  * License: LGPL-2.1 (see LICENSE in repository root)
  */
 package com.saggaos.app.terminal
@@ -10,9 +11,11 @@ import android.os.Process as AndroidProcess
 import android.system.OsConstants
 import com.saggaos.app.container.ProotBridge
 import com.saggaos.app.service.AiEngineRepository
+import com.saggaos.core.system.BackoffReconnector
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -29,14 +32,10 @@ enum class ShellState {
     EXTRACTING_ROOTFS,
     RUNNING_PTY,
     RUNNING_PIPE,
+    RECONNECTING,
     ERROR
 }
 
-/**
- * Manages an interactive Alpine ARM64 shell running inside libproot.so.
- * Uses a real /dev/ptmx pseudoterminal via libsagga_pty.so when available,
- * falling back cleanly to ProcessBuilder pipes in non-NDK builds.
- */
 class PtySession(
     private val context: Context,
     private val scope: CoroutineScope,
@@ -48,16 +47,32 @@ class PtySession(
     private val _lines = MutableStateFlow<List<String>>(emptyList())
     val lines: StateFlow<List<String>> = _lines.asStateFlow()
 
+    private val reconnector = BackoffReconnector(initialDelayMs = 1_000L, maxDelayMs = 30_000L)
+
+    @Volatile
+    private var manualStopRequested: Boolean = false
+    private var lastRows: Int = 30
+    private var lastCols: Int = 80
+
     private var ptyPfd: ParcelFileDescriptor? = null
     private var ptyPid: Int = -1
     private var fallbackProcess: Process? = null
     private var stdinStream: OutputStream? = null
     private var readerJob: Job? = null
     private var waitJob: Job? = null
+    private var reconnectJob: Job? = null
     private var partialLine = StringBuilder()
 
     fun start(rows: Int = 30, cols: Int = 80) {
-        stop()
+        lastRows = rows
+        lastCols = cols
+        stopInternal(manual = false)
+        manualStopRequested = false
+        reconnector.reset()
+        launchSession(rows, cols)
+    }
+
+    private fun launchSession(rows: Int, cols: Int) {
         scope.launch(Dispatchers.IO) {
             appendLine("\u001B[32m[SaggaOS]\u001B[0m Initializing Alpine ARM64 rootfs...")
             _state.value = ShellState.EXTRACTING_ROOTFS
@@ -102,6 +117,7 @@ class PtySession(
                     val pfd = SaggaPtyNative.adoptFd(masterFd)
                     ptyPfd = pfd
                     stdinStream = FileOutputStream(pfd.fileDescriptor)
+                    reconnector.reset()
                     _state.value = ShellState.RUNNING_PTY
                     appendLine("\u001B[32m[PTY]\u001B[0m Alpine ARM64 shell online (pid=$ptyPid, /dev/ptmx).")
                     AiEngineRepository.appendLog("[PROOT] Interactive PTY session started (pid=$ptyPid)")
@@ -109,31 +125,59 @@ class PtySession(
                     waitJob = scope.launch(Dispatchers.IO) {
                         val code = SaggaPtyNative.waitFor(ptyPid)
                         appendLine("\u001B[33m[PTY]\u001B[0m Session exited (code=$code)")
-                        if (_state.value == ShellState.RUNNING_PTY) _state.value = ShellState.IDLE
+                        handleUnexpectedDisconnect(code)
                     }
                     return@launch
                 }
             }
 
-            // Fallback to standard interactive pipe if libsagga_pty.so is absent
             runCatching {
                 val proc = ProotBridge.startInteractiveShell(context, rootFs)
                 fallbackProcess = proc
                 stdinStream = proc.outputStream
+                reconnector.reset()
                 _state.value = ShellState.RUNNING_PIPE
-                appendLine("\u001B[33m[PIPE]\u001B[0m Alpine ARM64 shell online (pipe fallback; build libsagga_pty.so for full PTY).")
+                appendLine("\u001B[33m[PIPE]\u001B[0m Alpine ARM64 shell online (pipe fallback).")
                 AiEngineRepository.appendLog("[PROOT] Interactive pipe shell started")
                 startReader(proc.inputStream)
                 waitJob = scope.launch(Dispatchers.IO) {
                     val code = runCatching { proc.waitFor() }.getOrDefault(-1)
                     appendLine("\u001B[33m[PIPE]\u001B[0m Session exited (code=$code)")
-                    if (_state.value == ShellState.RUNNING_PIPE) _state.value = ShellState.IDLE
+                    handleUnexpectedDisconnect(code)
                 }
             }.onFailure { err ->
                 val msg = "Failed to launch Alpine shell: ${err.message}"
                 appendLine("\u001B[31m[ERR]\u001B[0m $msg")
                 AiEngineRepository.appendLog("[PROOT:ERR] $msg")
                 _state.value = ShellState.ERROR
+                scheduleReconnect()
+            }
+        }
+    }
+
+    private fun handleUnexpectedDisconnect(exitCode: Int) {
+        if (manualStopRequested) {
+            _state.value = ShellState.IDLE
+            return
+        }
+        if (exitCode == 0) {
+            _state.value = ShellState.IDLE
+            return
+        }
+        scheduleReconnect()
+    }
+
+    private fun scheduleReconnect() {
+        if (manualStopRequested) return
+        reconnectJob?.cancel()
+        val delayMs = reconnector.nextDelayMs(applyJitter = true)
+        val attempt = reconnector.currentAttempt()
+        _state.value = ShellState.RECONNECTING
+        appendLine("\u001B[33m[BACKOFF]\u001B[0m Reconnecting Alpine shell in ${delayMs / 1000.0}s (attempt #$attempt)...")
+        reconnectJob = scope.launch(Dispatchers.IO) {
+            delay(delayMs)
+            if (!manualStopRequested) {
+                launchSession(lastRows, lastCols)
             }
         }
     }
@@ -160,6 +204,8 @@ class PtySession(
     }
 
     fun resize(rows: Int, cols: Int) {
+        lastRows = rows
+        lastCols = cols
         val fd = ptyPfd?.fd ?: return
         if (SaggaPtyNative.isAvailable && fd >= 0) {
             SaggaPtyNative.setPtyWindowSize(fd, rows, cols)
@@ -171,7 +217,12 @@ class PtySession(
         _lines.value = emptyList()
     }
 
-    fun stop() {
+    fun stop() = stopInternal(manual = true)
+
+    private fun stopInternal(manual: Boolean) {
+        manualStopRequested = manual
+        reconnectJob?.cancel()
+        reconnectJob = null
         readerJob?.cancel()
         readerJob = null
         waitJob?.cancel()

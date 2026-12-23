@@ -1,5 +1,5 @@
 /*
- * SaggaOS — Native Linux ARM64 + Local AI Core
+ * SaggaOS beta 2.0 — Native Linux ARM64 + Local AI Core State Bus
  * License: LGPL-2.1 (see LICENSE in repository root)
  */
 package com.saggaos.app.service
@@ -26,7 +26,11 @@ data class AiEngineState(
     val systemUsedRamMb: Long = 0L,
     val systemTotalRamMb: Long = 0L,
     val tokensPerSecond: Float = 0f,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val isFallbackActive: Boolean = false,
+    val fallbackBadge: String? = null,
+    val adrenoCpuForced: Boolean = false,
+    val authProtected: Boolean = false
 ) {
     val modelName: String
         get() = config.modelPath
@@ -35,7 +39,7 @@ data class AiEngineState(
             ?: "NO_MODEL"
 
     val endpointDisplay: String
-        get() = "${config.host}:${config.port}"
+        get() = "${config.strictHost}:${config.port}"
 
     val isActive: Boolean
         get() = status == EngineStatus.BOOTING || status == EngineStatus.ONLINE

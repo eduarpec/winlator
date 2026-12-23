@@ -79,9 +79,10 @@ dependencies {
     implementation 'androidx.compose.material3:material3'
     debugImplementation 'androidx.compose.ui:ui-tooling'
 
-    // Coroutines & Kotlinx Serialization (saggaOS beta 2.0 core)
+    // Coroutines, Kotlinx Serialization & DataStore Preferences (saggaOS beta 2.0 core)
     implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0'
     implementation 'org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3'
+    implementation 'androidx.datastore:datastore-preferences:1.1.1'
 
     // POSIX tar.gz / tar.xz rootfs extraction (preserved from Winlator core)
     implementation 'org.apache.commons:commons-compress:1.27.1'

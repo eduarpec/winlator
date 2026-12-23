@@ -1,5 +1,7 @@
 /*
- * SaggaOS beta 2.0 — System Tab (Live ThermalRamMonitor, LocalCircuitBreaker & SaggaForegroundService Logs)
+ * SaggaOS beta 2.0 — System Tab
+ * Fixes: full-screen verticalScroll + single-line CLEAR/COPY/ALL chips (maxLines=1, softWrap=false, widthIn)
+ * + Adreno Vulkan Fallback & FTS5 status visibility.
  * License: LGPL-2.1 (see LICENSE in repository root)
  */
 package com.saggaos.app.ui.screens
@@ -13,13 +15,14 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -47,6 +50,7 @@ import com.saggaos.app.service.AiEngineRepository
 import com.saggaos.app.ui.theme.SaggaColors
 import com.saggaos.core.agents.SaggaAgentRegistry
 import com.saggaos.core.models_manager.CircuitBreakerState
+import com.saggaos.core.settings.SaggaSettingsRepository
 import com.saggaos.core.system.SaggaForegroundService
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -57,12 +61,14 @@ fun SystemScreen(agentRegistry: SaggaAgentRegistry) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
-    val listState = rememberLazyListState()
+    val settingsRepo = remember { SaggaSettingsRepository.getInstance(context) }
 
+    val settings by settingsRepo.settings.collectAsState()
     val breakerSnap by agentRegistry.slot2Breaker.snapshot.collectAsState()
     val fgsRunning by SaggaForegroundService.isRunning.collectAsState()
     val fgsLogs by SaggaForegroundService.logsFlow.collectAsState()
     val engineLogs by AiEngineRepository.logs.collectAsState()
+    val engineState by AiEngineRepository.state.collectAsState()
 
     var telemetry by remember { mutableStateOf(agentRegistry.thermalRamMonitor.snapshot()) }
     var linuxHealthy by remember { mutableStateOf(agentRegistry.alpineLauncher.isHealthy()) }
@@ -73,19 +79,13 @@ fun SystemScreen(agentRegistry: SaggaAgentRegistry) {
         while (true) {
             telemetry = agentRegistry.thermalRamMonitor.snapshot()
             linuxHealthy = agentRegistry.alpineLauncher.isHealthy()
-            delay(2000L)
+            delay(2_000L)
         }
     }
 
     val combinedLogs = remember(fgsLogs, engineLogs, errorsOnly) {
         val merged = (fgsLogs + engineLogs).takeLast(SaggaForegroundService.MAX_LOGS)
         if (!errorsOnly) merged else merged.filter { isSystemErrorLine(it) }
-    }
-
-    LaunchedEffect(combinedLogs.size) {
-        if (combinedLogs.isNotEmpty()) {
-            listState.animateScrollToItem(combinedLogs.lastIndex)
-        }
     }
 
     val breakerColor = when (breakerSnap.state) {
@@ -98,6 +98,7 @@ fun SystemScreen(agentRegistry: SaggaAgentRegistry) {
         modifier = Modifier
             .fillMaxSize()
             .background(SaggaColors.Background)
+            .verticalScroll(rememberScrollState())
     ) {
         // Studio Header
         Row(
@@ -107,7 +108,7 @@ fun SystemScreen(agentRegistry: SaggaAgentRegistry) {
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = "System & Telemetry",
                     color = SaggaColors.TextPrimary,
@@ -115,10 +116,12 @@ fun SystemScreen(agentRegistry: SaggaAgentRegistry) {
                     fontSize = 15.sp
                 )
                 Text(
-                    text = "ThermalRamMonitor • LocalCircuitBreaker • FGS Ring Logs",
+                    text = "ThermalRamMonitor • CircuitBreaker • FGS Logs",
                     color = SaggaColors.TextMuted,
                     fontFamily = FontFamily.Monospace,
-                    fontSize = 10.sp
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
 
@@ -141,7 +144,6 @@ fun SystemScreen(agentRegistry: SaggaAgentRegistry) {
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // Thermal & RAM Monitor Card
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -173,10 +175,42 @@ fun SystemScreen(agentRegistry: SaggaAgentRegistry) {
                     SaggaColors.Accent
                 )
                 SystemMetricRow(
-                    "Alpine Runtime",
-                    if (linuxHealthy) "HEALTHY (/bin/sh ready)" else "NEEDS_INIT",
+                    "Alpine / Docs",
+                    "${if (linuxHealthy) "Alpine OK" else "Alpine INIT"} • ${if (agentRegistry.investigadorEngine.fts5Available) "FTS5" else "LIKE fallback"}",
                     if (linuxHealthy) SaggaColors.AccentTeal else SaggaColors.AccentAmber
                 )
+                SystemMetricRow(
+                    "Adreno / Auth",
+                    "${if (settings.adrenoVulkanFallback) "CPU Forced (-ngl 0)" else "Vulkan Auto"} • ${if (engineState.authProtected) "Bearer OK" else "Loopback"}",
+                    if (settings.adrenoVulkanFallback) SaggaColors.AccentAmber else SaggaColors.AccentTeal
+                )
+            }
+
+            // Adreno Vulkan Fallback Quick Toggle Card
+            if (settings.adrenoVulkanFallback) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(SaggaColors.AccentAmber.copy(alpha = 0.10f))
+                        .border(0.75.dp, SaggaColors.AccentAmber.copy(alpha = 0.5f), RoundedCornerShape(10.dp))
+                        .padding(10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "adreno_vulkan_fallback=true (CPU directo)",
+                        color = SaggaColors.AccentAmber,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    SystemChip(
+                        label = "Reset",
+                        accent = SaggaColors.AccentAmber,
+                        onClick = { scope.launch { settingsRepo.setAdrenoVulkanFallback(false) } }
+                    )
+                }
             }
 
             // LocalCircuitBreaker Card
@@ -231,21 +265,25 @@ fun SystemScreen(agentRegistry: SaggaAgentRegistry) {
             }
         }
 
-        // Ring Log Header
+        // Ring Log Header (single-line chips guaranteed with maxLines=1, softWrap=false, widthIn)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(SaggaColors.Surface)
-                .padding(horizontal = 14.dp, vertical = 8.dp),
+                .padding(horizontal = 12.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "SYSTEM LOG BUFFER (${combinedLogs.size}/${SaggaForegroundService.MAX_LOGS})",
+                text = "LOGS (${combinedLogs.size}/${SaggaForegroundService.MAX_LOGS})",
                 color = SaggaColors.TextSecondary,
                 fontFamily = FontFamily.Monospace,
                 fontSize = 10.sp,
-                fontWeight = FontWeight.SemiBold
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
             )
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 SystemChip(
@@ -275,35 +313,28 @@ fun SystemScreen(agentRegistry: SaggaAgentRegistry) {
 
         HorizontalDivider(thickness = 0.5.dp, color = SaggaColors.BorderSubtle)
 
-        if (combinedLogs.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
-                contentAlignment = Alignment.Center
-            ) {
+        // Full-scroll friendly Log Viewport
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 220.dp)
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            if (combinedLogs.isEmpty()) {
                 Text(
                     text = if (errorsOnly) "No errors in buffer" else "Awaiting saggaOS beta 2.0 events...",
                     color = SaggaColors.TextMuted,
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.sp
                 )
-            }
-        } else {
-            LazyColumn(
-                state = listState,
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(3.dp)
-            ) {
-                items(combinedLogs) { line ->
+            } else {
+                combinedLogs.takeLast(120).forEach { line ->
                     val color = when {
                         isSystemErrorLine(line) -> SaggaColors.CrimsonError
-                        line.contains("[SWARM]") || line.contains("[ORQUESTA]") -> SaggaColors.Accent
+                        line.contains("[SWARM]") || line.contains("[ORQUESTA]") || line.contains("[RUN]") -> SaggaColors.Accent
                         line.contains("[RUNNER]") || line.contains("[INVESTIGADOR]") -> SaggaColors.AccentTeal
-                        line.contains("[GUARD]") -> SaggaColors.AccentAmber
+                        line.contains("[GUARD]") || line.contains("[FALLBACK]") -> SaggaColors.AccentAmber
                         else -> SaggaColors.TextSecondary
                     }
                     Text(
@@ -335,7 +366,9 @@ private fun SystemMetricRow(label: String, value: String, valueColor: Color) {
         Text(
             text = label,
             color = SaggaColors.TextMuted,
-            fontSize = 11.sp
+            fontSize = 11.sp,
+            maxLines = 1,
+            softWrap = false
         )
         Text(
             text = value,
@@ -357,7 +390,9 @@ private fun SystemChip(
     onClick: () -> Unit
 ) {
     Box(
+        contentAlignment = Alignment.Center,
         modifier = Modifier
+            .widthIn(min = 52.dp)
             .clip(RoundedCornerShape(6.dp))
             .background(accent.copy(alpha = 0.14f))
             .border(0.75.dp, accent.copy(alpha = 0.65f), RoundedCornerShape(6.dp))
@@ -369,7 +404,9 @@ private fun SystemChip(
             color = accent,
             fontFamily = FontFamily.Monospace,
             fontWeight = FontWeight.SemiBold,
-            fontSize = 10.sp
+            fontSize = 10.sp,
+            maxLines = 1,
+            softWrap = false
         )
     }
 }
